@@ -6,12 +6,12 @@
  */
 
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { CodexSession, PermissionAsk } from './codex-session.ts'
 import { MIRROR_TOOL_NAME, PROVIDER } from './constants.ts'
 import type { ToolOutcome } from './events.ts'
+import { providerLlmError } from './llm-error.ts'
 
 /** What a new Codex session inherits from the one it replaces. */
 export interface SessionStart {
@@ -102,12 +102,12 @@ export class SessionRegistry {
    */
   resolveSession(sessionId: string): CodexSession {
     const agent = this.deps.getAgent(sessionId)
-    if (agent === undefined) throw new LlmError(`找不到会话 ${sessionId}。`, 'CODEX_START_FAILED')
+    if (agent === undefined) throw providerLlmError(`找不到会话 ${sessionId}。`, 'CODEX_START_FAILED')
     const current = this.sessions.get(sessionId)
     if (current !== undefined && !current.replaceable) return current
     this.stopSession(sessionId)
     const { cwd } = agent.session.header
-    if (cwd === undefined) throw new LlmError('Codex 需要工作目录，但这个会话没有。', 'CODEX_START_FAILED')
+    if (cwd === undefined) throw providerLlmError('Codex 需要工作目录，但这个会话没有。', 'CODEX_START_FAILED')
     const session = this.deps.createSession(agent, sessionId, cwd, {
       sentMessageIds: current?.sentMessageIds ?? NO_MESSAGES,
       inheritedReplay: current?.checkpoint,

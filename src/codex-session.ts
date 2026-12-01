@@ -1,11 +1,12 @@
 /** One persistent Codex app-server and native thread for one DSH conversation. */
-import { LlmError, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { ToolCallId } from '@deepseek-ai/dsh-llm'
 import type { FinishReason, RequestMessage, StreamChunk } from '@deepseek-ai/dsh-llm'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval'
 import type { AppServer, ServerHandlers } from './app-server.ts'
 import { RpcError } from './app-server.ts'
 import { AsyncQueue, abortReason, untilAborted } from './async-queue.ts'
 import { DEFAULT_MODEL_ID, MIRROR_TOOL_NAME } from './constants.ts'
+import { providerLlmError } from './llm-error.ts'
 import { itemOutcome, TOOL_TYPES } from './events.ts'
 import type { ToolOutcome } from './events.ts'
 import { mirrorArgs } from './mirror-args.ts'
@@ -228,7 +229,7 @@ export class CodexSession {
       this.diagnostics.set({ id: 'permissions', kind: 'permissions', severity: 'info', message: 'Codex 已应用当前会话的沙箱与审批设置。' })
     } catch (error) {
       if (signal.aborted) return
-      const failure = new LlmError(`Codex 运行中权限同步失败，已停止进程：${String(error)}`, 'CODEX_PERMISSION_UPDATE_FAILED')
+      const failure = providerLlmError(`Codex 运行中权限同步失败，已停止进程：${String(error)}`, 'CODEX_PERMISSION_UPDATE_FAILED')
       this.diagnostics.set({ id: 'permissions', kind: 'permissions', severity: 'error', message: failure.message })
       this.die(failure)
       throw failure
@@ -501,7 +502,7 @@ export class CodexSession {
       const deadline = AbortSignal.timeout(this.deps.cancelGraceMs)
       await untilAborted(Promise.all([this.goalBoundary, this.childrenBoundary]), deadline).catch(error => this.deps.warn(`Codex 关闭前状态核对失败：${String(error)}`))
     }
-    this.die(new LlmError(reason ?? 'Codex 会话已关闭。', 'CODEX_STOPPED'))
+    this.die(providerLlmError(reason ?? 'Codex 会话已关闭。', 'CODEX_STOPPED'))
     await this.server?.close()
   }
 
