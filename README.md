@@ -12,7 +12,7 @@ Codex 自己负责 agent loop、system prompt、工具执行、AGENTS.md、原�
 
 ## 安装
 
-需要 Node.js 22+、DSH `>=0.2.2-rc.1 <0.3.0`（已验证支持至 `0.2.2-rc.5`），以及已安装、已配置认证的本机 Codex。
+需要 Node.js `^24.22.3 || >=26.13.1`、DSH `>=0.3.0-rc.1 <0.4.0`，以及已安装、已配置认证的本机 Codex。
 
 ```bash
 npm install -g @openai/codex
@@ -22,7 +22,7 @@ codex login
 已有可用的 Codex 配置或登录态时，可直接使用。使用 npm 包安装：
 
 ```bash
-dsh plugin --profile web add dsh-plugin-codex-app-server
+dsh plugin --profile web add dsh-plugin-codex-app-server@latest
 ```
 
 从源码安装：

@@ -117,8 +117,15 @@ export default class TavloCodex extends Service {
       resolveSession: id => this.registry.resolveSession(id),
       currentTurnMessageIds: id => this.registry.currentTurnMessageIds(id),
     }))
-    ctx.tools.register(createCodexTool({ waitForTool: exec => this.registry.waitForTool(exec) }), {
-      when: ({ modelSelection }) => this.registry.isOwnRoute(modelSelection.provider),
+    const mirror = createCodexTool({ waitForTool: exec => this.registry.waitForTool(exec) })
+    const visible = (scope?: object) => {
+      if (!scope || !('id' in scope) || typeof scope.id !== 'string') return false
+      const agent = ctx.agents.get(scope.id as SessionId)
+      return agent === scope && this.registry.isOwnRoute(agent.model.current()?.provider ?? '')
+    }
+    ctx.tools.include({
+      get: (name, scope) => name === mirror.name && visible(scope) ? mirror : undefined,
+      getAll: scope => visible(scope) ? [mirror] : [],
     })
     ctx.on('session/event', (session, event) => {
       this.registry.observeEvent(session.id, event)

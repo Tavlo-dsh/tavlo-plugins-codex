@@ -1,7 +1,7 @@
 /** Durable native-loop facts. Kept outside DSH's single-call usage/pressure slot. */
 import { z } from 'zod'
 import { isDeepStrictEqual } from 'node:util'
-import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ProjectionDefinition } from '@deepseek-ai/dsh-session-projection'
 

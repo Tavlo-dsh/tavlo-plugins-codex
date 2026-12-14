@@ -1,16 +1,32 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { appendPluginRecord, Session, SessionId } from '@deepseek-ai/dsh-session'
+import { checkSessionLog, SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
+import { ArraySessionData, SessionDataService, type SessionDataCreateOptions } from '@deepseek-ai/dsh-session-data'
+import { appendPluginRecord, Session } from '@deepseek-ai/dsh-session-store'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
 import { foldNativeState, initialNativeState, nativeStateProjection, nativeStateProjectionWithDefaults, publishNativeState, STATE_RECORD } from '../src/native-state.ts'
 
+class TestSessionData extends SessionDataService {
+  protected async createData(header: SessionHeader, options: SessionDataCreateOptions) {
+    return new ArraySessionData(checkSessionLog(header.id, header, options.seed, options.inheritedEventCount, 'snapshot'), this)
+  }
+  async open(): Promise<never> { throw new Error('No stored sessions') }
+}
+
+async function createSession(ctx: Context, id: string, previous?: Session) {
+  const seed = previous && JSON.parse(JSON.stringify(await previous.readEvents()))
+  const data = await ctx.sessionData.create(SessionId(id), {}, { seed })
+  return Session.fromData(data, { mode: previous ? 'restore' : 'create' })
+}
+
 describe('native state through real DSH persistence and projections', () => {
-  it('publishes a client snapshot and recovers a checkpoint without touching the model surface', async () => {
+  it('publishes a client snapshot and replays persisted events without touching the model surface', async () => {
     const ctx = new Context()
     try {
+      await ctx.plugin(TestSessionData)
       await ctx.plugin(SessionProjectionRegistry)
       const handle = await ctx.sessionProjections.register(nativeStateProjection)
-      const session = Session.create(SessionId('native-state-test'))
+      const session = await createSession(ctx, 'native-state-test')
       const state = initialNativeState()
       state.threadId = 'thread'
       state.usage.consumed.totalTokens = 330
@@ -20,10 +36,11 @@ describe('native state through real DSH persistence and projections', () => {
       expect(handle.stateOf(session)).toEqual(state)
       expect(ctx.sessionProjections.snapshot(session).values.tavloCodex).toMatchObject({ threadId: 'thread', usage: state.usage, speed: state.speed })
       expect(ctx.sessionProjections.summaryKeys().has('tavloCodex')).toBe(false)
-      const checkpoint = ctx.sessionProjections.checkpoint(session)
-      expect(checkpoint).toBeDefined()
+      expect(session.readonlyView().getState('tavloCodex')).toMatchObject({
+        value: state, meta: { stateVersion: nativeStateProjection.stateVersion, error: false },
+      })
       // Restoration is tested using the persisted event bytes, not only a mocked fold.
-      const restored = Session.create(SessionId('restored'), JSON.parse(JSON.stringify(session.snapshotEvents())))
+      const restored = await createSession(ctx, 'restored', session)
       expect(handle.stateOf(restored)).toEqual(state)
       expect(restored.surface.nodes).toHaveLength(0)
     } finally { await ctx.fiber.dispose() }
@@ -31,9 +48,10 @@ describe('native state through real DSH persistence and projections', () => {
   it('replays mixed legacy and incremental records without duplicating unchanged tool output', async () => {
     const ctx = new Context()
     try {
+      await ctx.plugin(TestSessionData)
       await ctx.plugin(SessionProjectionRegistry)
       const handle = await ctx.sessionProjections.register(nativeStateProjection)
-      const session = Session.create(SessionId('long-history'))
+      const session = await createSession(ctx, 'long-history')
       const state = initialNativeState()
       const output = 'retained output'.repeat(4096)
       state.tools.first = { threadId: 'thread', turnId: 'turn', itemId: 'first', type: 'commandExecution', status: 'completed', output, truncated: false, messages: [] }
@@ -61,7 +79,7 @@ describe('native state through real DSH persistence and projections', () => {
       const count = session.snapshotEvents().length
       publish()
       expect(session.snapshotEvents()).toHaveLength(count)
-      const reopened = Session.create(SessionId('long-history-reopened'), JSON.parse(JSON.stringify(session.snapshotEvents())))
+      const reopened = await createSession(ctx, 'long-history-reopened', session)
       expect(handle.stateOf(reopened)).toStrictEqual(state)
     } finally { await ctx.fiber.dispose() }
   })
@@ -79,9 +97,10 @@ describe('native state through real DSH persistence and projections', () => {
   it.each([true, false, undefined])('exposes the deployment default %s without persisting it in history', async fastMode => {
     const ctx = new Context()
     try {
+      await ctx.plugin(TestSessionData)
       await ctx.plugin(SessionProjectionRegistry)
       const handle = await ctx.sessionProjections.register(nativeStateProjectionWithDefaults(fastMode))
-      const session = Session.create(SessionId('default-speed-test'))
+      const session = await createSession(ctx, 'default-speed-test')
       const state = initialNativeState()
       publishNativeState(session, state, handle.stateOf(session))
       expect(ctx.sessionProjections.snapshot(session).values.tavloCodex).toEqual({
