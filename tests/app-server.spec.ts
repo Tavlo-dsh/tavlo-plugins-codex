@@ -110,6 +110,22 @@ describe('app-server wire transport', () => {
     expect(c.terminate).toHaveBeenCalledOnce()
     await c.client.close()
   })
+  it('does not terminate an unrelated turn when title sync times out or replies late', async () => {
+    vi.useFakeTimers()
+    const c = connection(1000)
+    try {
+      const lost = expect(c.client.request('thread/name/set', { threadId: 't', name: 'fallback' })).rejects.toThrow('timed out')
+      await vi.advanceTimersByTimeAsync(500)
+      const turn = c.client.request('turn/start', { threadId: 't' }).catch(error => error)
+      await vi.advanceTimersByTimeAsync(500); await lost
+      expect(c.terminate).not.toHaveBeenCalled()
+      c.stdout.write('{"id":1,"result":{}}\n{"id":2,"result":{"turn":{"id":"one"}}}\n')
+      expect(await turn).toEqual({ turn: { id: 'one' } })
+      expect(c.handlers.failure).not.toHaveBeenCalled()
+      expect(c.requests).toHaveLength(2)
+      expect(c.client['pending'].size).toBe(0)
+    } finally { await c.client.close(); vi.useRealTimers() }
+  })
   it('reports bounded stderr diagnostics when a process exits', async () => {
     const c = connection()
     const rejected = expect(c.client.request('pending', {})).rejects.toThrow('fatal: test error')

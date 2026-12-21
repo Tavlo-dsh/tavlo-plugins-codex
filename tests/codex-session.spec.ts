@@ -48,6 +48,7 @@ class FakeServer implements AppServer {
   onSteer?: () => Promise<unknown>
   onInterrupt?: (params: Record<string, unknown>) => Promise<unknown>
   onSettings?: (params: Record<string, unknown>) => Promise<unknown>
+  onName?: (params: Record<string, unknown>) => Promise<unknown>
   constructor(readonly handlers: ServerHandlers) {}
   async request(method: string, params: Record<string, unknown>): Promise<unknown> {
     this.calls.push({ method, params })
@@ -57,6 +58,7 @@ class FakeServer implements AppServer {
       return {}
     }
     if (method === 'thread/settings/update' && this.onSettings) return this.onSettings(params)
+    if (method === 'thread/name/set' && this.onName) return this.onName(params)
     if (method === 'thread/list') return { data: [], nextCursor: null }
     if (method === 'thread/read') return { thread: { id: params.threadId, parentThreadId: this.childParents.get(String(params.threadId)) ?? 'thread', status: { type: this.childTurns.has(String(params.threadId)) ? this.childTurns.get(String(params.threadId))!.some(turn => record(turn).status === 'inProgress') ? 'active' : 'idle' : 'notLoaded' } } }
     if (method === 'thread/turns/list') return { data: this.childTurns.get(String(params.threadId)) ?? [] }
@@ -131,6 +133,79 @@ function hostGoalFixture() {
     },
   }
 }
+
+describe('title synchronization and live input', () => {
+  it('allows first input and steer while the rc.4 fallback title has not returned', async () => {
+    const { session, server } = setup()
+    await session.goal('get', options([]))
+    const gate = Promise.withResolvers<void>()
+    server().onName = () => gate.promise
+    const name = session.setName('fallback', false, options([]))
+    await vi.waitFor(() => expect(server().calls.some(c => c.method === 'thread/name/set')).toBe(true))
+    const result = collect(session.stream(options())).catch((err: Error) => err)
+    try {
+      await started(server)
+      await session.steer('u2', 'additional input')
+      server().end()
+      expect(await result).not.toBeInstanceOf(Error)
+      expect(server().calls.filter(c => c.method === 'turn/start')).toHaveLength(1)
+      expect(server().calls.filter(c => c.method === 'turn/steer')).toHaveLength(1)
+    } finally { gate.resolve(); await name }
+    expect(session.state.name.nativeTitle).toBe('fallback')
+  })
+  it('keeps one superseding manual title and ignores automatic titles behind it', async () => {
+    const { session, server } = setup()
+    await session.goal('get', options([]))
+    const gate = Promise.withResolvers<void>()
+    server().onName = () => gate.promise
+    const first = session.setName('fallback', false, options([]))
+    await vi.waitFor(() => expect(server().calls.at(-1)?.method).toBe('thread/name/set'))
+    const pending = Promise.allSettled([session.setName('user title', true, options([])), session.setName('auto', false, options([]))])
+    gate.resolve(); await first
+    expect((await pending).map(p => p.status)).toEqual(['fulfilled', 'fulfilled'])
+    expect(server().calls.filter(c => c.method === 'thread/name/set').map(c => c.params.name)).toEqual(['fallback', 'user title'])
+    expect(session.state.name).toMatchObject({ nativeTitle: 'user title', pinned: true })
+  })
+  it('does not send a queued name after losing ownership', async () => {
+    let current = true
+    const { session, server } = setup({ isCurrent: () => current })
+    await session.goal('get', options([]))
+    const gate = Promise.withResolvers<void>()
+    server().onName = () => gate.promise
+    const first = session.setName('initial', false, options([]))
+    await vi.waitFor(() => expect(server().calls.at(-1)?.method).toBe('thread/name/set'))
+    const pending = Promise.allSettled([first, session.setName('new', true, options([]))])
+    current = false; gate.resolve()
+    expect((await pending)[1]?.status).toBe('rejected')
+    expect(server().calls.filter(c => c.method === 'thread/name/set')).toHaveLength(1)
+  })
+  it('keeps the exclusive gate for settings that affect actual execution', async () => {
+    const { session, server } = setup()
+    await session.goal('get', options([]))
+    const gate = Promise.withResolvers<void>()
+    server().onSettings = () => gate.promise
+    const setting = session.setFast(true, options([]))
+    try {
+      await expect(collect(session.stream(options()))).rejects.toThrow('设置正在更新')
+      expect(server().counter).toBe(0)
+    } finally { gate.resolve(); await setting }
+  })
+  it('coalesces duplicate title notifications, rejects superseded writes and skips aborted ones', async () => {
+    const { session, server } = setup()
+    await session.goal('get', options([]))
+    const gate = Promise.withResolvers<void>()
+    server().onName = () => gate.promise
+    const first = session.setName('one', false, options([]))
+    await vi.waitFor(() => expect(server().calls.at(-1)?.method).toBe('thread/name/set'))
+    const ctrl = new AbortController()
+    const pending = Promise.allSettled([first, session.setName(' one ', false, options([])),
+      session.setName('old', false, options([])), session.setName('cancel', true, options([], { signal: ctrl.signal }))])
+    ctrl.abort(); gate.resolve()
+    expect((await pending).map(r => r.status)).toEqual(['fulfilled', 'fulfilled', 'rejected', 'rejected'])
+    expect(server().calls.filter(c => c.method === 'thread/name/set')).toHaveLength(1)
+    expect(session.state.name.nativeTitle).toBe('one')
+  })
+})
 
 describe('Codex sessions managed by DSH goal mode', () => {
   it('forwards admitted host rounds and reports completion before releasing the DSH turn', async () => {

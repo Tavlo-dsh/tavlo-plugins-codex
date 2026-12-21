@@ -82,7 +82,9 @@ export class AppServerClient implements AppServer {
       const timer = setTimeout(() => {
         if (!this.pending.has(id)) return
         const error = new Error(`Codex RPC timed out: ${method}`)
-        if (signal === undefined) this.fail(error)
+        // A lost metadata receipt is not a transport fault. Leave this mutation
+        // unconfirmed, never retry it, and keep the active conversation alive.
+        if (signal === undefined && method !== 'thread/name/set') this.fail(error)
         else this.take(id)?.reject(error)
       }, timeoutMs)
       timer.unref()

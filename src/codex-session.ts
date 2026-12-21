@@ -184,6 +184,9 @@ export class CodexSession {
   private startupUsage: RpcNotification[] = []
   private initialization: Promise<void> | undefined
   private controlling = false
+  // Titles are metadata, not execution settings. One writer plus one coalesced successor.
+  private titleWrite?: { title: string; pinned: boolean; done: Promise<void> }
+  private nextTitle?: { title: string; pinned: boolean; signal?: AbortSignal; completion: PromiseWithResolvers<void> }
   private readonly controls: NativeControls
   private goalBoundary: Promise<void> = Promise.resolve()
   private hostGoalUpdates: Promise<void> = Promise.resolve()
@@ -396,7 +399,45 @@ export class CodexSession {
     await this.control(request, () => this.controls.setFast(enabled))
   }
   async setName(title: string, pinned: boolean, request: StepRequest): Promise<void> {
-    await this.control(request, () => this.controls.setName(title, pinned), true)
+    const { signal } = request
+    signal?.throwIfAborted()
+    this.throwIfDead()
+    title = title.replace(/\s+/g, ' ').trim()
+    if (!title || Buffer.byteLength(title) > 1024) throw new Error('会话名称需非空且不超过 1024 UTF-8 字节。')
+    const active = this.titleWrite, next = this.nextTitle
+    if (!pinned && (this.nativeState.name.pinned || active?.pinned || next?.pinned)) return
+    if (active) {
+      if (next?.title === title && next.pinned === pinned && !next.signal?.aborted) return next.completion.promise
+      if (!next && active.title === title && active.pinned === pinned) return active.done
+      next?.completion.reject(new Error('会话名称已被较新的修改取代。'))
+      const completion = Promise.withResolvers<void>()
+      this.nextTitle = { title, pinned, signal, completion }
+      return completion.promise
+    }
+    // A fallback session/title may arrive during the first prompt, before the
+    // host even calls stream(). It must not take the mode/goal/permission lock.
+    const done = this.writeTitle(title, pinned, signal, this.ensureInitialized(request, signal ?? NEVER))
+    this.titleWrite = { title, pinned, done }
+    return done
+  }
+  private async writeTitle(title: string, pinned: boolean, signal: AbortSignal | undefined, ready = this.initialization): Promise<void> {
+    try {
+      await ready
+      signal?.throwIfAborted()
+      this.throwIfDead()
+      if (!this.threadId || !this.server || this.permissionSyncing) throw new Error('会话状态未确认，未同步名称。')
+      await this.controls.setName(title, pinned)
+      this.throwIfDead()
+    } finally {
+      this.titleWrite = undefined
+      const next = this.nextTitle
+      if (next) {
+        this.nextTitle = undefined
+        const done = this.writeTitle(next.title, next.pinned, next.signal)
+        this.titleWrite = { title: next.title, pinned: next.pinned, done }
+        void done.then(next.completion.resolve, next.completion.reject)
+      }
+    }
   }
   async goal(action: 'get' | 'set' | 'pause' | 'resume' | 'clear' | 'budget', request: StepRequest, value?: string | number | null): Promise<string | undefined> {
     if (action !== 'get' && this.hostGoals.managed()) throw new Error('当前目标由 DSH 管理，请使用已有目标栏或 /goal 命令。')
@@ -1071,8 +1112,8 @@ export class CodexSession {
         else if (this.turnId) this.notification(notification)
       }
       this.deps.publishNativeState(this.nativeState)
-      if (this.nativeState.name.title && this.nativeState.name.title !== this.nativeState.name.nativeTitle) {
-        await this.controls.setName(this.nativeState.name.title, this.nativeState.name.pinned)
+      if (!this.titleWrite && this.nativeState.name.title && this.nativeState.name.title !== this.nativeState.name.nativeTitle) {
+        void this.setName(this.nativeState.name.title, this.nativeState.name.pinned, request)
           .catch(error => this.deps.warn(`Codex name synchronization failed: ${String(error)}`))
       }
       signal.throwIfAborted()
