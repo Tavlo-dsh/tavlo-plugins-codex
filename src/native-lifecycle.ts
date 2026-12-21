@@ -1,8 +1,16 @@
 /** Read-only reconciliation: never resume a child merely to observe it. */
 import { setTimeout as delay } from 'node:timers/promises'
-import type { NativeState } from './native-state.ts'
+import type { NativeAgent, NativeState } from './native-state.ts'
 import { record, text } from './protocol.ts'
-import { runningAgent, type NativeAgents } from './native-agents.ts'
+import { ownsAgent, runningAgent, type NativeAgents } from './native-agents.ts'
+import { untilAborted } from './async-queue.ts'
+
+export class UnconfirmedChildren extends Error {
+  constructor(readonly threadIds: readonly string[]) {
+    super(`子代理停止未确认：${threadIds.join('、')}`)
+    this.name = 'UnconfirmedChildren'
+  }
+}
 
 export interface LifecycleDeps {
   state(): NativeState
@@ -16,16 +24,25 @@ export class NativeLifecycle {
   constructor(private readonly deps: LifecycleDeps) {}
 
   refresh(): Promise<void> {
-    const next = this.chain.then(() => this.scan())
-    this.chain = next.catch(() => undefined)
-    return next
+    return this.enqueue(this.deps.signal).then(() => undefined)
   }
 
-  private async scan(): Promise<void> {
-    const { signal, agents, request } = this.deps
-    signal.throwIfAborted()
+  private enqueue(signal: AbortSignal): Promise<Set<NativeAgent>> {
     const root = this.deps.state().threadId
-    if (!root) return
+    const next = this.chain.then(() => this.scan(root, signal))
+    this.chain = next.then(() => undefined, () => undefined)
+    return untilAborted(next, signal)
+  }
+
+  private async scan(root: string | undefined, signal: AbortSignal): Promise<Set<NativeAgent>> {
+    const { agents, request, state } = this.deps
+    const checked = new Set<NativeAgent>()
+    const check = () => {
+      signal.throwIfAborted()
+      if (state().threadId !== root) throw new Error('Codex root identity changed')
+    }
+    check()
+    if (!root) return checked
     // A parent can finish before its spawn event reaches this client. Discover
     // persisted descendants too, including nested children, before declaring idle.
     const candidates: Record<string, unknown>[] = []
@@ -33,53 +50,80 @@ export class NativeLifecycle {
     let cursor: string | undefined
     do {
       const page = record(await request('thread/list', { ancestorThreadId: root, sourceKinds: ['subAgent', 'subAgentReview', 'subAgentCompact', 'subAgentThreadSpawn', 'subAgentOther'], limit: 100, ...(cursor ? { cursor } : {}) }))
-      signal.throwIfAborted()
+      check()
       if (!Array.isArray(page.data)) throw new Error('Codex did not return a descendant thread list')
+      if (candidates.length + page.data.length > 256) throw new Error('Codex descendant limit exceeded')
       candidates.push(...page.data.map(record))
-      if (candidates.length > 256) throw new Error('Codex descendant limit exceeded')
+      if (page.nextCursor != null && !text(page.nextCursor)) throw new Error('Codex descendant cursor invalid')
       cursor = text(page.nextCursor) || undefined
       if (cursor && cursors.has(cursor)) throw new Error('Codex descendant cursor repeated')
       if (cursor) cursors.add(cursor)
+      if (cursors.size >= 256) throw new Error('Codex descendant page limit exceeded')
     } while (cursor)
-    // Thread list ordering does not guarantee parents precede their children.
-    for (let pass = 0; pass <= candidates.length; pass++) {
-      let added = false
-      for (const thread of candidates) {
-        const id = text(thread.id), parent = text(thread.parentThreadId)
-        if (!id || this.deps.state().agents[id] || (parent !== root && !this.deps.state().agents[parent])) continue
-        agents.notification({ method: 'thread/started', params: { thread } })
-        added = true
-      }
-      if (!added) break
+    // Verify parents first. Neither the list nor a stored child entry alone grants control.
+    const parents = new Map<string, string>()
+    for (const [id, agent] of Object.entries(state().agents)) {
+      if (ownsAgent(state(), id)) parents.set(id, agent.parentThreadId)
+      else if (runningAgent(agent)) throw new Error('Codex child identity invalid')
     }
-    for (const agent of Object.values(this.deps.state().agents)) {
-      signal.throwIfAborted()
-      const metadata = record(record(await request('thread/read', { threadId: agent.threadId, includeTurns: false })).thread)
-      if (metadata.id !== agent.threadId || metadata.parentThreadId !== agent.parentThreadId) throw new Error('Codex child identity changed')
-      const response = record(await request('thread/turns/list', { threadId: agent.threadId, limit: 3, sortDirection: 'desc', itemsView: 'full' }))
-      if (!Array.isArray(response.data)) throw new Error('Codex did not return child turns')
-      signal.throwIfAborted()
-      // A terminal event arriving during a read is newer than that snapshot.
-      if (this.deps.state().agents[agent.threadId] === agent) agents.snapshot(metadata, response.data)
+    for (const thread of candidates) {
+      const id = text(thread.id), parent = text(thread.parentThreadId)
+      if (!id || !parent || id === root || id === parent || (parents.has(id) && parents.get(id) !== parent)) throw new Error('Codex child identity changed')
+      parents.set(id, parent)
+    }
+    const verified = new Set([root])
+    for (;;) {
+      const size = verified.size
+      for (const [id, parent] of parents) {
+        if (!verified.has(parent) || verified.has(id)) continue
+        check()
+        const previous = Object.hasOwn(state().agents, id) ? state().agents[id] : undefined
+        const metadata = record(record(await request('thread/read', { threadId: id, includeTurns: false })).thread)
+        check()
+        if (metadata.id !== id || metadata.parentThreadId !== parent) throw new Error('Codex child identity changed')
+        const observed = Object.hasOwn(state().agents, id) ? state().agents[id] : undefined
+        if (!observed) agents.notification({ method: 'thread/started', params: { thread: metadata } })
+        const agent = state().agents[id]
+        if (!agent || !ownsAgent(state(), id) || agent.parentThreadId !== parent) throw new Error('Codex child identity or limit invalid')
+        verified.add(id)
+        if (previous !== observed) continue
+        const response = record(await request('thread/turns/list', { threadId: id, limit: 3, sortDirection: 'desc', itemsView: 'full' }))
+        check()
+        if (!Array.isArray(response.data)) throw new Error('Codex did not return child turns')
+        // A live event arriving during either read supersedes the snapshot.
+        if (state().agents[id] !== agent) continue
+        agents.snapshot(metadata, response.data)
+        const current = state().agents[id]
+        if (current && ownsAgent(state(), id) && current.parentThreadId === parent) checked.add(current)
+      }
+      if (verified.size === size) return checked
     }
   }
 
   /** An interrupt acknowledgement is not proof that the child has stopped. */
   async stop(signal: AbortSignal): Promise<void> {
-    const requested = new Set<string>()
+    signal = AbortSignal.any([signal, this.deps.signal])
+    const root = this.deps.state().threadId
     for (;;) {
       signal.throwIfAborted()
-      await this.refresh()
+      const checked = await this.enqueue(signal)
       signal.throwIfAborted()
-      const known = Object.values(this.deps.state().agents)
-      const active = known.filter(agent => agent.activeTurnId)
-      if (!known.some(runningAgent)) return
-      for (const agent of active) {
-        const key = `${agent.threadId}:${agent.activeTurnId}`
-        if (requested.has(key)) continue
-        requested.add(key)
-        await this.deps.request('turn/interrupt', { threadId: agent.threadId, turnId: agent.activeTurnId })
+      if (this.deps.state().threadId !== root) throw new Error('Codex root identity changed')
+      const known = Object.values(this.deps.state().agents).filter(agent => ownsAgent(this.deps.state(), agent.threadId))
+      if (!known.some(runningAgent)) {
+        const unknown = known.filter(agent => ['notLoaded', 'connectionLost', 'systemError', 'notFound'].includes(agent.status))
+        if (unknown.length) throw new UnconfirmedChildren(unknown.map(agent => agent.threadId))
+        return
+      }
+      for (const agent of known) {
+        signal.throwIfAborted()
+        if (!checked.has(agent) || !agent.activeTurnId || agent.interruptRequested || !runningAgent(agent)) continue
+        const state = this.deps.state()
+        if (state.threadId !== root || !ownsAgent(state, agent.threadId)) throw new Error('Codex child identity changed')
+        if (state.agents[agent.threadId] !== agent) continue
+        // Claim before sending. A delayed reply must not mutate the next child turn.
         this.deps.agents.interruptRequested(agent.threadId)
+        await untilAborted(this.deps.request('turn/interrupt', { threadId: agent.threadId, turnId: agent.activeTurnId }), signal)
       }
       await delay(50, undefined, { signal })
     }

@@ -58,7 +58,9 @@ describe('permissions and protocol mappings', () => {
   it('renders terminal calls and exact file patch fragments', () => {
     expect(mirrorArgs({ type: 'commandExecution', id: 'cmd', command: 'pwd' })).toMatchObject({ kind: 'execute', command: 'pwd' })
     expect(mirrorArgs({ type: 'fileChange', id: 'edit', changes: [{ path: '/a', kind: { type: 'update' }, diff: '--- a\n+++ a\n@@ -1 +1 @@\n-old\n+new' }] }).diffs).toEqual([{ path: '/a', oldText: 'old', newText: 'new' }])
-    expect(mirrorArgs({ type: 'fileChange', id: 'add', changes: [{ path: '/b', kind: { type: 'add' }, diff: '+created' }] }).diffs).toEqual([{ path: '/b', oldText: null, newText: 'created' }])
+    // A bare add is verbatim file content, not a patch hunk. The original plus must survive.
+    expect(mirrorArgs({ type: 'fileChange', id: 'add', changes: [{ path: '/b', kind: { type: 'add' }, diff: '+created' }] }).diffs).toEqual([{ path: '/b', oldText: null, newText: '+created' }])
+    expect(mirrorArgs({ type: 'fileChange', id: 'add', changes: [{ path: '/b', kind: { type: 'add' }, diff: '--- /dev/null\n+++ b/b\n@@ -0,0 +1 @@\n+created' }] }).diffs).toEqual([{ path: '/b', oldText: null, newText: 'created' }])
   })
   it('discovers native model ids/efforts and hides internal models', () => {
     expect(fromModelInfo([

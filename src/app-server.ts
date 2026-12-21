@@ -1,10 +1,14 @@
 /** JSONL, bidirectional JSON-RPC connection over a DSH-owned subprocess. */
+import { addAbortListener } from 'node:events'
 import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
 import type { RpcId, RpcNotification, RpcRequest } from './protocol.ts'
 import { record } from './protocol.ts'
 
+type HistoryMethod = 'thread/items/read' | 'thread/items/list'
 export interface AppServer {
   request(method: string, params: Record<string, unknown>): Promise<unknown>
+  /** Only isolates the waiter. Unbounded replies can still exceed the shared frame limit. */
+  requestReadOnly?(method: HistoryMethod, params: Record<string, unknown>, signal: AbortSignal, timeoutMs: number): Promise<unknown>
   notify(method: string, params?: Record<string, unknown>): void
   respond(id: RpcId, result: unknown): void
   reject(id: RpcId, message: string): void
@@ -23,16 +27,18 @@ interface Pending {
   resolve(value: unknown): void
   reject(error: Error): void
   timer: ReturnType<typeof setTimeout>
+  abortListener?: ReturnType<typeof addAbortListener>
 }
 const MAX_LINE_BYTES = 32 * 1024 * 1024
+const MAX_HISTORY_TIMEOUT_MS = 2_000
 
 export class AppServerClient implements AppServer {
   private sequence = 0
   private pending = new Map<RpcId, Pending>()
+  private historyId: RpcId | undefined
   private buffer = ''
   private stderr = ''
   private failed: Error | undefined
-  private closing = false
 
   constructor(
     private readonly child: SubprocessHandle,
@@ -51,19 +57,58 @@ export class AppServerClient implements AppServer {
       onStderr(chunk.trimEnd())
     })
     void child.done.then(
-      outcome => this.fail(new Error(`Codex app-server exited (${outcome.exitCode ?? outcome.signal ?? 'unknown'}).${this.stderr.length > 0 ? `\n${this.stderr}` : ''}`)),
+      outcome => this.fail(new Error(`Codex app-server exited (${outcome.exitCode ?? outcome.signal ?? 'unknown'}).${this.stderr.length > 0 ? `\n${this.stderr}` : ''}`), 'exited'),
       error => this.fail(error instanceof Error ? error : new Error(String(error))),
     )
   }
 
   request(method: string, params: Record<string, unknown>): Promise<unknown> {
+    return this.issue(method, params, this.timeoutMs)
+  }
+  requestReadOnly(method: HistoryMethod, params: Record<string, unknown>, signal: AbortSignal, timeoutMs: number): Promise<unknown> {
+    if (method !== 'thread/items/read' && method !== 'thread/items/list') return Promise.reject(new Error('Codex history method not allowed'))
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_HISTORY_TIMEOUT_MS) {
+      return Promise.reject(new RangeError(`Codex history timeout must be 1–${MAX_HISTORY_TIMEOUT_MS} ms`))
+    }
+    if (!(signal instanceof AbortSignal)) return Promise.reject(new TypeError('Codex history requires an AbortSignal'))
+    if (signal.aborted) return Promise.reject(new DOMException('Codex history request aborted', 'AbortError'))
+    if (this.historyId !== undefined) return Promise.reject(new Error('Codex history request already in progress'))
+    return this.issue(method, params, timeoutMs, signal)
+  }
+  private issue(method: string, params: Record<string, unknown>, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     if (this.failed !== undefined) return Promise.reject(this.failed)
     const id = ++this.sequence
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.fail(new Error(`Codex RPC timed out: ${method}`)), this.timeoutMs)
+      const timer = setTimeout(() => {
+        if (!this.pending.has(id)) return
+        const error = new Error(`Codex RPC timed out: ${method}`)
+        // A lost metadata or post-interrupt receipt is not a transport fault.
+        // Never retry a mutation or tear down a later turn on its behalf.
+        if (signal === undefined && method !== 'thread/name/set' && method !== 'thread/backgroundTerminals/list'
+          && method !== 'thread/backgroundTerminals/terminate') this.fail(error)
+        else this.take(id)?.reject(error)
+      }, timeoutMs)
       timer.unref()
-      this.pending.set(id, { resolve, reject, timer })
-      try { this.send({ id, method, params }) } catch (error) {
+      const pending: Pending = { resolve, reject, timer }
+      this.pending.set(id, pending)
+      let line: string
+      try {
+        if (signal !== undefined) {
+          this.historyId = id
+          pending.abortListener = addAbortListener(signal, () => {
+            this.take(id)?.reject(new DOMException('Codex history request aborted', 'AbortError'))
+          })
+        }
+        line = JSON.stringify({ id, method, params })
+      } catch (error) {
+        const cause = error instanceof Error ? error : new Error(String(error))
+        if (signal === undefined) this.fail(cause)
+        else this.take(id)?.reject(cause)
+        return
+      }
+      // A parameter getter may have aborted or closed the connection during serialization.
+      if (!this.pending.has(id)) return
+      try { this.write(line) } catch (error) {
         this.fail(error instanceof Error ? error : new Error(String(error)))
       }
     })
@@ -73,17 +118,15 @@ export class AppServerClient implements AppServer {
   reject(id: RpcId, message: string): void { this.send({ id, error: { code: -32601, message } }) }
 
   async close(): Promise<void> {
-    if (!this.closing) {
-      this.closing = true
-      this.fail(new Error('Codex app-server connection closed'))
-      this.child.stdin?.end()
-      this.child.terminate()
-    }
+    this.fail(new Error('Codex app-server connection closed'), 'closed')
     await this.child.done.catch(() => undefined)
   }
   private send(message: unknown): void {
     if (this.failed !== undefined) throw this.failed
-    this.child.stdin!.write(`${JSON.stringify(message)}\n`, error => { if (error) this.fail(error) })
+    this.write(JSON.stringify(message))
+  }
+  private write(line: string): void {
+    this.child.stdin!.write(`${line}\n`, error => { if (error) this.fail(error) })
   }
   private receive(chunk: string): void {
     if (this.failed !== undefined) return
@@ -103,32 +146,51 @@ export class AppServerClient implements AppServer {
   }
   private dispatch(message: Record<string, unknown>): void {
     const { id, method } = message
-    const hasId = typeof id === 'number' || typeof id === 'string'
-    if (typeof method === 'string') {
+    const validId = typeof id === 'string' || (typeof id === 'number' && Number.isSafeInteger(id))
+    if (Object.hasOwn(message, 'id') && !validId) throw new Error('invalid RPC id')
+    const hasError = Object.hasOwn(message, 'error')
+    const hasResult = Object.hasOwn(message, 'result')
+    if (Object.hasOwn(message, 'method')) {
+      if (typeof method !== 'string' || hasError || hasResult) throw new Error('invalid RPC method envelope')
       const params = record(message.params)
-      if (hasId) this.handlers.request({ id, method, params })
+      if (validId) this.handlers.request({ id, method, params })
       else this.handlers.notification({ method, params })
       return
     }
-    if (!hasId) throw new Error('missing response id or method')
+    if (!validId) throw new Error('missing response id or method')
+    if (!this.pending.has(id)) return
+    if (hasError) {
+      // Only a well-formed error qualifies as an RPC rejection. Leave the waiter registered on
+      // malformed or contradictory frames so fail() can reject it as an unknown outcome.
+      if (hasResult) throw new Error('RPC response has both result and error')
+      const { code, message: detail } = record(message.error)
+      if (typeof code !== 'number' || !Number.isSafeInteger(code) || typeof detail !== 'string') {
+        throw new Error('invalid RPC error body')
+      }
+      this.take(id)?.reject(new RpcError(code, detail))
+    } else if (hasResult) this.take(id)?.resolve(message.result)
+    else this.take(id)?.reject(new Error('Codex RPC response has neither result nor error'))
+  }
+  private take(id: RpcId): Pending | undefined {
     const pending = this.pending.get(id)
     if (pending === undefined) return
     this.pending.delete(id)
+    if (this.historyId === id) this.historyId = undefined
     clearTimeout(pending.timer)
-    if ('error' in message) {
-      const error = record(message.error)
-      pending.reject(new RpcError(typeof error.code === 'number' ? error.code : -32603, String(error.message)))
-    } else if ('result' in message) pending.resolve(message.result)
-    else pending.reject(new Error('Codex RPC response has neither result nor error'))
+    pending.abortListener?.[Symbol.dispose]()
+    return pending
   }
-  private fail(error: Error): void {
+  private fail(error: Error, cause: 'fault' | 'closed' | 'exited' = 'fault'): void {
     if (this.failed !== undefined) return
     this.failed = error
-    for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error) }
-    this.pending.clear()
-    if (!this.closing) {
-      this.handlers.failure(error)
-      this.child.terminate()
+    this.buffer = ''
+    for (const id of this.pending.keys()) this.take(id)?.reject(error)
+    // The first terminal transition owns teardown, even if failure() re-enters close().
+    try {
+      if (cause === 'closed') this.child.stdin?.end()
+      else this.handlers.failure(error)
+    } finally {
+      if (cause !== 'exited') this.child.terminate()
     }
   }
 }

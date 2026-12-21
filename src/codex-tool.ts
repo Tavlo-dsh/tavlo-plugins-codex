@@ -7,6 +7,7 @@
 
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { defineTool, TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
+import { z } from 'zod'
 import type {
   FileDiff,
   ToolCallView,
@@ -16,7 +17,8 @@ import type {
   ToolRunContext,
 } from '@deepseek-ai/dsh-tools'
 import { MIRROR_TOOL_NAME } from './constants.ts'
-import type { MirrorArgs } from './mirror-args.ts'
+import { fileChangeMirror, type MirrorArgs } from './mirror-args.ts'
+import { record } from './protocol.ts'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { ToolOutcome } from './events.ts'
 
@@ -32,6 +34,20 @@ const DIFF_SCHEMA = {
     path: { type: 'string', required: true },
     oldText: { oneOf: [{ type: 'string' }, { type: 'null' }], required: true },
     newText: { type: 'string', required: true },
+  },
+} as const
+const CHANGE_SCHEMA = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    path: { type: 'string', required: true },
+    diff: { type: 'string' },
+    kind: {
+      type: 'object', required: true, additionalProperties: false,
+      properties: {
+        type: { type: 'string', required: true, enum: ['add', 'delete', 'update', 'unknown'] },
+        move_path: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+      },
+    },
   },
 } as const
 const IMAGE_SCHEMA = {
@@ -50,7 +66,60 @@ function diffsOf(args: MirrorArgs): FileDiff[] {
   return (args.diffs ?? []).map((diff) => ({ ...diff }))
 }
 
+const VERIFY = '请用 /codex progress 核查原调用。'
+const MAX_CHANGES = 128, MAX_UNITS = 65_536, MAX_META_BYTES = 256 * 1024
+const label = z.string().min(1).max(4096)
+const change = z.strictObject({
+  path: label,
+  kind: z.union([
+    z.strictObject({ type: z.enum(['add', 'delete', 'unknown']) }),
+    z.strictObject({ type: z.literal('update'), move_path: label.nullable() }),
+  ]),
+  diff: z.string().max(MAX_UNITS).optional(),
+})
+const previewSchema = z.strictObject({ changes: z.array(change).min(1).max(MAX_CHANGES) })
+const diffMetaSchema = z.strictObject({
+  title: z.string().max(MAX_UNITS).optional(),
+  diffs: z.array(z.strictObject({ path: label, oldText: z.string().max(MAX_UNITS).nullable(), newText: z.string().max(MAX_UNITS) })).min(1).max(MAX_CHANGES),
+})
+const fits = (value: unknown) => Buffer.byteLength(JSON.stringify(value)) <= MAX_META_BYTES
+
+// Enforce the aggregate budget before parsing any patch. Never drop just one
+// oversized file: that would make a partial set look like the complete change.
+function filePreview(value: unknown) {
+  const rows = record(value).changes
+  if (!Array.isArray(rows) || rows.length > MAX_CHANGES) return
+  const parsed = previewSchema.safeParse(value)
+  if (!parsed.success) return
+  const data = parsed.data
+  if (data.changes.reduce((n, c) => n + (c.diff?.length ?? 0), 0) > MAX_UNITS || !fits({ file: data })) return
+  return data
+}
+
+function diffMeta(value: unknown) {
+  const diffs = record(value).diffs
+  if (!Array.isArray(diffs) || diffs.length > MAX_CHANGES) return
+  const parsed = diffMetaSchema.safeParse(value)
+  if (!parsed.success) return
+  const data = parsed.data
+  if (data.diffs.reduce((n, d) => n + (d.oldText?.length ?? 0) + d.newText.length, 0) > MAX_UNITS || !fits(data)) return
+  return data
+}
+
+/** A successful root call's meta.diffs is also the native Web diff-card contract. */
+function fileMeta(value: unknown) {
+  const file = filePreview(value)
+  if (!file) return null
+  const mirror = fileChangeMirror({ id: '', type: 'fileChange', changes: file.changes })
+  if (mirror?.diffs?.length === file.changes.length) {
+    const meta = diffMeta({ title: mirror.title, diffs: mirror.diffs })
+    if (meta) return meta
+  }
+  return { file }
+}
+
 function presentCall(args: MirrorArgs): ToolCallView {
+  const title = args.tool === 'fileChange' ? `${args.title}（开始时快照，以最终结果为准）` : args.title
   if (args.command !== undefined) {
     return {
       card: 'terminal',
@@ -60,10 +129,10 @@ function presentCall(args: MirrorArgs): ToolCallView {
   }
   const locations = args.path === undefined ? undefined : [{ path: args.path }]
   const diffs = diffsOf(args)
-  if (diffs.length > 0) return { card: 'diff', title: args.title, diffs, ...(locations === undefined ? {} : { locations }) }
+  if (diffs.length > 0) return { card: 'diff', title, diffs, ...(locations === undefined ? {} : { locations }) }
   return {
     card: 'generic',
-    title: args.title,
+    title,
     kind: args.kind,
     rawInput: args.input,
     ...(locations === undefined ? {} : { locations }),
@@ -75,10 +144,22 @@ function resultText(result: ToolResult): string {
 }
 
 function presentResult(args: MirrorArgs, result: ToolResult): ToolResultView | undefined {
+  if (args.tool === 'fileChange') {
+    if (result.isError) return { card: 'generic', title: `未能确认文件变更。${VERIFY}` }
+    const meta = diffMeta(result.meta)
+    if (meta) return { card: 'diff', title: meta.title || '最终文件差异', diffs: meta.diffs }
+    // A replay can supply arbitrary JSON. Validate the entire fallback envelope
+    // rather than interpreting a malformed applied diff as a different result.
+    const envelope = record(result.meta)
+    const file = Object.keys(envelope).length === 1 && Object.hasOwn(envelope, 'file') ? filePreview(envelope.file) : undefined
+    if (!file) return { card: 'generic', title: `没有可展示的最终文件差异。${VERIFY}` }
+    const mirror = fileChangeMirror({ type: 'fileChange', id: '', changes: file.changes })
+    const content = file.changes.map(c => ({ type: 'text' as const, text: `${c.path}\n${c.diff ?? '（未提供补丁正文）'}` }))
+    return { card: 'generic', title: mirror?.title ?? '最终文件变更', content: [...result.content, ...content] }
+  }
   if (result.isError) return undefined
   if (args.command !== undefined) return { card: 'terminal', output: resultText(result) }
-  const diffs = diffsOf(args)
-  return diffs.length > 0 ? { card: 'diff', diffs } : undefined
+  return undefined
 }
 
 /** DSH aborts with a plain object, which would be logged as `[object Object]`. */
@@ -111,13 +192,27 @@ export function createCodexTool(deps: CodexToolDeps): ToolDefinition {
       schema: {
         type: 'object',
         additionalProperties: false,
-        properties: { text: { type: 'string', required: true }, images: { type: 'array', items: IMAGE_SCHEMA } },
+        properties: {
+          text: { type: 'string', required: true }, images: { type: 'array', items: IMAGE_SCHEMA },
+          file: {
+            type: 'object', additionalProperties: false,
+            properties: { changes: { type: 'array', required: true, items: CHANGE_SCHEMA } },
+          },
+        },
       },
       render: (_args, value) => [{ type: 'text', text: value.text }, ...(value.images ?? []).map(attachment => ({ type: 'image' as const, attachment: attachment as unknown as ImageAttachmentRef }))],
+      presentationMeta: (args, value) => args.tool === 'fileChange' ? fileMeta(value.file) : null,
     },
-    async execute(_args, exec) {
+    async execute(args, exec) {
       const outcome = await waitForOutcome(deps, exec)
-      if (outcome.isError) throw new Error(outcome.text.length > 0 ? outcome.text : 'Codex 报告这次调用失败。')
+      if (outcome.isError) {
+        const error = outcome.text || 'Codex 报告这次调用失败。'
+        throw new Error(args.tool === 'fileChange' ? `${error}\n${VERIFY}` : error)
+      }
+      if (args.tool === 'fileChange') {
+        const file = filePreview(outcome.file)
+        return file ? { text: outcome.text, file } : { text: `${outcome.text}\n最终差异缺失、受限或超出预览上限。${VERIFY}` }
+      }
       return { text: outcome.text, ...(outcome.images ? { images: [...outcome.images] } : {}) }
     },
     presentCall: (args) => presentCall(args as unknown as MirrorArgs),

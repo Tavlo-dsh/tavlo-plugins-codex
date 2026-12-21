@@ -22,6 +22,19 @@ const options = (messages: RequestMessage[] = [user()], extra: Partial<StepReque
 async function collect(stream: AsyncIterable<StreamChunk>): Promise<StreamChunk[]> {
   const out: StreamChunk[] = []; for await (const chunk of stream) out.push(chunk); return out
 }
+function mirrorCallId(chunks: StreamChunk[]): string {
+  const blocks = chunks.filter(c => c.type === 'block-end' && c.block.type === 'tool-call' && c.block.name === 'codex_tool')
+  expect(blocks).toHaveLength(1)
+  const block = blocks[0]!
+  if (block.type !== 'block-end' || block.block.type !== 'tool-call') throw new Error('missing mirror tool call')
+  const id = block.block.id
+  expect(id).toEqual(expect.any(String))
+  expect(id.length).toBeGreaterThan(0)
+  const deltas = chunks.filter(c => c.type === 'tool-call-delta' && c.index === block.index)
+  expect(deltas).toHaveLength(1)
+  expect(deltas[0]).toMatchObject({ id, name: 'codex_tool' })
+  return id
+}
 class FakeServer implements AppServer {
   calls: { method: string; params: Record<string, unknown> }[] = []
   answers: { id: string | number; result: unknown }[] = []
@@ -34,16 +47,21 @@ class FakeServer implements AppServer {
   childParents = new Map<string, string>()
   onSteer?: () => Promise<unknown>
   onInterrupt?: (params: Record<string, unknown>) => Promise<unknown>
+  onTerminals?: () => Promise<unknown>
   onSettings?: (params: Record<string, unknown>) => Promise<unknown>
+  onName?: (params: Record<string, unknown>) => Promise<unknown>
   constructor(readonly handlers: ServerHandlers) {}
   async request(method: string, params: Record<string, unknown>): Promise<unknown> {
     this.calls.push({ method, params })
+    if (method === 'thread/backgroundTerminals/list' && this.onTerminals) return this.onTerminals()
+    if (method === 'thread/backgroundTerminals/terminate') return { terminated: true }
     if (method === 'turn/interrupt' && this.onInterrupt) return this.onInterrupt(params)
     if (method === 'turn/interrupt' && params.threadId !== 'thread') {
       this.childTurns.set(String(params.threadId), [{ id: params.turnId, status: 'interrupted' }])
       return {}
     }
     if (method === 'thread/settings/update' && this.onSettings) return this.onSettings(params)
+    if (method === 'thread/name/set' && this.onName) return this.onName(params)
     if (method === 'thread/list') return { data: [], nextCursor: null }
     if (method === 'thread/read') return { thread: { id: params.threadId, parentThreadId: this.childParents.get(String(params.threadId)) ?? 'thread', status: { type: this.childTurns.has(String(params.threadId)) ? this.childTurns.get(String(params.threadId))!.some(turn => record(turn).status === 'inProgress') ? 'active' : 'idle' : 'notLoaded' } } }
     if (method === 'thread/turns/list') return { data: this.childTurns.get(String(params.threadId)) ?? [] }
@@ -55,7 +73,10 @@ class FakeServer implements AppServer {
       this.emit('thread/goal/updated', { goal: this.goalState })
       return { goal: this.goalState }
     }
-    if (method === 'thread/start' || method === 'thread/resume' || method === 'thread/fork') return { thread: { id: method === 'thread/fork' ? 'fork' : 'thread' }, model: 'configured-model', reasoningEffort: 'medium', serviceTier: params.serviceTier === 'fast' ? 'priority' : params.serviceTier ?? null }
+    if (method === 'thread/fork') this.childTurns.set('fork', [{ id: params.lastTurnId, status: 'completed' }])
+    if (method === 'thread/start' || method === 'thread/resume' || method === 'thread/fork') return {
+      thread: method === 'thread/fork' ? { id: 'fork', forkedFromId: params.threadId } : { id: params.threadId ?? 'thread' },
+      model: 'configured-model', reasoningEffort: 'medium', serviceTier: params.serviceTier === 'fast' ? 'priority' : params.serviceTier ?? null }
     if (method === 'account/read') return { account: { type: 'chatgpt' } }
     if (method === 'windowsSandbox/readiness') return { status: 'ready' }
     if (method === 'model/list') return { data: [{ model: 'configured-model', displayName: 'Native', description: '', inputModalities: ['text', 'image'], supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }], nextCursor: null }
@@ -86,7 +107,14 @@ function setup(overrides: Partial<CodexSessionDeps> = {}): { session: CodexSessi
   const deps: CodexSessionDeps = {
     dshSessionId: 'dsh', cwd: '/workspace', provider: 'codex', sentMessageIds: new Set(), after: Promise.resolve(), cancelGraceMs: 100,
     nativeState: initialNativeState(), publishNativeState: vi.fn(),
-    startServer: handlers => { server = new FakeServer(handlers); for (const agent of Object.values(deps.nativeState.agents)) server.childParents.set(agent.threadId, agent.parentThreadId); return server }, policy: () => ({}), readImage: async () => new Uint8Array([1, 2]),
+    startServer: handlers => {
+      server = new FakeServer(handlers)
+      for (const agent of Object.values(deps.nativeState.agents)) {
+        server.childParents.set(agent.threadId, agent.parentThreadId)
+        if (agent.status === 'completed') server.childTurns.set(agent.threadId, [{ id: 'old-child-turn', status: 'completed' }])
+      }
+      return server
+    }, policy: () => ({}), readImage: async () => new Uint8Array([1, 2]),
     onModels: vi.fn(), onContextWindow: vi.fn(), askQuestion: vi.fn(async () => undefined), warn: vi.fn(), ...overrides,
   }
   const session = new CodexSession(deps); sessions.push(session)
@@ -108,6 +136,164 @@ function hostGoalFixture() {
     },
   }
 }
+
+describe('scoped cancellation of a running unified command', () => {
+  const command = { type: 'commandExecution', id: 'item', status: 'inProgress', source: 'unifiedExecStartup', processId: 'p7', cwd: '/workspace', command: 'clock' }
+  const row = { itemId: 'item', processId: 'p7', cwd: '/workspace', command: 'wrapped clock', osPid: 900 }
+  const list = 'thread/backgroundTerminals/list', terminate = 'thread/backgroundTerminals/terminate'
+  async function running(extra = {}, deps: Partial<CodexSessionDeps> = {}) {
+    const { session, server } = setup({ cancelGraceMs: 1000, ...deps })
+    const result = collect(session.stream(options()))
+    await started(server)
+    const peer = server()
+    peer.onTerminals = async () => ({ data: [row], nextCursor: null })
+    peer.item('started', { ...command, ...extra })
+    await result
+    const stops = () => peer.calls.filter(c => c.method.endsWith('/terminate') || c.method.endsWith('/clean'))
+    return { session, peer, stops }
+  }
+  const tick = () => new Promise<void>(resolve => setImmediate(resolve))
+  it('requires both native acknowledgements, uses only the matching id once and does not synthesize tool success', async () => {
+    const { session, peer, stops } = await running()
+    const ack = Promise.withResolvers<object>()
+    peer.onInterrupt = () => ack.promise
+    peer.onTerminals = async () => ({ data: [{ ...row, itemId: 'other', processId: 'old' }, row], nextCursor: null })
+    session.abandonTurn(); session.abandonTurn(); peer.end('interrupted'); await tick()
+    expect(stops()).toEqual([])
+    ack.resolve({}); await tick(); peer.end('interrupted'); await tick()
+    expect(peer.calls.filter(c => c.method === list)).toHaveLength(1)
+    expect(stops()).toEqual([{ method: terminate, params: { threadId: 'thread', processId: 'p7' } }])
+    expect(Object.values(session.state.tools)[0]?.status).toBe('waiting')
+    peer.item('completed', { ...command, status: 'failed', exitCode: 1 })
+    expect(Object.values(session.state.tools)[0]?.status).toBe('failed')
+  })
+  it.each(['natural', 'other', 'cwd', 'reused', 'page', 'duplicate', 'ended', 'interaction', 'secret', 'host', 'many', 'unsupported',
+    'unowned', 'no-id', 'changed', 'deferred', 'foreign-row', 'bad-list', 'lost-ack', 'hidden-row', 'other-source'])(
+    'does not stop an unproven terminal: %s', async scenario => {
+      const { session, peer, stops } = await running(scenario === 'interaction' ? { source: 'unifiedExecInteraction' }
+        : scenario === 'secret' ? { isSecret: true } : scenario === 'no-id' ? { processId: null }
+          : scenario === 'other-source' ? { source: 'agent' } : {})
+      if (scenario === 'lost-ack') peer.onInterrupt = async () => { throw new RpcError(-32601, 'no ack') }
+      if (scenario === 'ended') peer.item('completed', { ...command, status: 'completed', exitCode: 0 })
+      if (scenario === 'deferred') peer.item('completed', { ...command, outputDeferred: true })
+      if (scenario === 'many') peer.item('started', { ...command, id: 'b', processId: 'p8' })
+      if (scenario === 'changed') peer.item('started', { ...command, processId: 'changed' })
+      peer.onTerminals = async () => {
+        if (scenario === 'unsupported') throw new RpcError(-32601, 'unsupported')
+        if (scenario === 'foreign-row') return { data: [{ ...row, threadId: 'other' }], nextCursor: null }
+        if (scenario === 'hidden-row') return { data: [{ ...row, isSecret: true }], nextCursor: null }
+        if (scenario === 'bad-list') return { data: [null, row], nextCursor: null }
+        if (scenario === 'unowned') peer.emit('turn/started', { turn: { id: 'foreign', status: 'inProgress' } })
+        const match = scenario === 'other' ? { ...row, itemId: 'old' } : scenario === 'cwd' ? { ...row, cwd: '/elsewhere' }
+          : scenario === 'reused' ? { ...row, processId: 'other' } : row
+        return { data: scenario === 'duplicate' ? [row, { ...row, itemId: 'other' }] : [match], nextCursor: scenario === 'page' ? 'more' : null }
+      }
+      if (scenario === 'host') session.hostTurnEnded()
+      else session.abandonTurn()
+      peer.end(scenario === 'natural' ? 'completed' : 'interrupted'); await tick()
+      expect(stops()).toEqual([]); expect(peer.closed).toBe(false)
+      if (scenario === 'unsupported' || scenario === 'lost-ack') expect(session.state.diagnostics.some(d => d.id === 'terminalStop')).toBe(true)
+    })
+  it('never treats a settings transition as an explicit terminal stop', async () => {
+    let sandbox = 'workspaceWrite'
+    const { session, peer, stops } = await running({}, { policy: () => ({ sandboxPolicy: { type: sandbox } }) })
+    peer.onInterrupt = async () => { peer.end('interrupted'); return {} }
+    sandbox = 'readOnly'; await session.refreshPermissions()
+    expect(peer.counter).toBe(2); expect(stops()).toEqual([])
+    expect(peer.calls.some(c => c.method === list)).toBe(false); peer.end()
+  })
+  it.each(['replaced', 'tool-end', 'deadline', 'next-turn'])('rechecks after waiting for the list: %s', async scenario => {
+    let current = true
+    const { session, peer, stops } = await running({}, { isCurrent: () => current, cancelGraceMs: scenario === 'deadline' ? 30 : 1000 })
+    const rows = Promise.withResolvers<object>()
+    peer.onTerminals = () => rows.promise
+    session.abandonTurn(); await tick(); expect(stops()).toEqual([])
+    peer.end('interrupted'); await tick(); expect(peer.calls.some(c => c.method === list)).toBe(true)
+    if (scenario === 'replaced') current = false
+    if (scenario === 'tool-end') peer.item('completed', { ...command, status: 'completed', exitCode: 0 })
+    if (scenario === 'deadline') await new Promise(resolve => setTimeout(resolve, 60))
+    const next = scenario === 'next-turn' ? collect(session.stream(options([user('u2')]))) : undefined
+    await tick(); expect(peer.counter).toBe(1)
+    rows.resolve({ data: [row], nextCursor: null }); await tick()
+    expect(peer.closed).toBe(false)
+    if (next) {
+      expect(stops()).toHaveLength(1); expect(peer.counter).toBe(2); peer.end(); await next
+    } else expect(stops()).toEqual([])
+  })
+})
+
+describe('title synchronization and live input', () => {
+  it('allows first input and steer while the rc.4 fallback title has not returned', async () => {
+    const { session, server } = setup()
+    await session.goal('get', options([]))
+    const gate = Promise.withResolvers<void>()
+    server().onName = () => gate.promise
+    const name = session.setName('fallback', false, options([]))
+    await vi.waitFor(() => expect(server().calls.some(c => c.method === 'thread/name/set')).toBe(true))
+    const result = collect(session.stream(options())).catch((err: Error) => err)
+    try {
+      await started(server)
+      await session.steer('u2', 'additional input')
+      server().end()
+      expect(await result).not.toBeInstanceOf(Error)
+      expect(server().calls.filter(c => c.method === 'turn/start')).toHaveLength(1)
+      expect(server().calls.filter(c => c.method === 'turn/steer')).toHaveLength(1)
+    } finally { gate.resolve(); await name }
+    expect(session.state.name.nativeTitle).toBe('fallback')
+  })
+  it('keeps one superseding manual title and ignores automatic titles behind it', async () => {
+    const { session, server } = setup()
+    await session.goal('get', options([]))
+    const gate = Promise.withResolvers<void>()
+    server().onName = () => gate.promise
+    const first = session.setName('fallback', false, options([]))
+    await vi.waitFor(() => expect(server().calls.at(-1)?.method).toBe('thread/name/set'))
+    const pending = Promise.allSettled([session.setName('user title', true, options([])), session.setName('auto', false, options([]))])
+    gate.resolve(); await first
+    expect((await pending).map(p => p.status)).toEqual(['fulfilled', 'fulfilled'])
+    expect(server().calls.filter(c => c.method === 'thread/name/set').map(c => c.params.name)).toEqual(['fallback', 'user title'])
+    expect(session.state.name).toMatchObject({ nativeTitle: 'user title', pinned: true })
+  })
+  it('does not send a queued name after losing ownership', async () => {
+    let current = true
+    const { session, server } = setup({ isCurrent: () => current })
+    await session.goal('get', options([]))
+    const gate = Promise.withResolvers<void>()
+    server().onName = () => gate.promise
+    const first = session.setName('initial', false, options([]))
+    await vi.waitFor(() => expect(server().calls.at(-1)?.method).toBe('thread/name/set'))
+    const pending = Promise.allSettled([first, session.setName('new', true, options([]))])
+    current = false; gate.resolve()
+    expect((await pending)[1]?.status).toBe('rejected')
+    expect(server().calls.filter(c => c.method === 'thread/name/set')).toHaveLength(1)
+  })
+  it('keeps the exclusive gate for settings that affect actual execution', async () => {
+    const { session, server } = setup()
+    await session.goal('get', options([]))
+    const gate = Promise.withResolvers<void>()
+    server().onSettings = () => gate.promise
+    const setting = session.setFast(true, options([]))
+    try {
+      await expect(collect(session.stream(options()))).rejects.toThrow('设置正在更新')
+      expect(server().counter).toBe(0)
+    } finally { gate.resolve(); await setting }
+  })
+  it('coalesces duplicate title notifications, rejects superseded writes and skips aborted ones', async () => {
+    const { session, server } = setup()
+    await session.goal('get', options([]))
+    const gate = Promise.withResolvers<void>()
+    server().onName = () => gate.promise
+    const first = session.setName('one', false, options([]))
+    await vi.waitFor(() => expect(server().calls.at(-1)?.method).toBe('thread/name/set'))
+    const ctrl = new AbortController()
+    const pending = Promise.allSettled([first, session.setName(' one ', false, options([])),
+      session.setName('old', false, options([])), session.setName('cancel', true, options([], { signal: ctrl.signal }))])
+    ctrl.abort(); gate.resolve()
+    expect((await pending).map(r => r.status)).toEqual(['fulfilled', 'fulfilled', 'rejected', 'rejected'])
+    expect(server().calls.filter(c => c.method === 'thread/name/set')).toHaveLength(1)
+    expect(session.state.name.nativeTitle).toBe('one')
+  })
+})
 
 describe('Codex sessions managed by DSH goal mode', () => {
   it('forwards admitted host rounds and reports completion before releasing the DSH turn', async () => {
@@ -216,7 +402,7 @@ describe('native Codex conversation', () => {
     await started(server)
     expect(server().calls.find(c => c.method === `thread/${operation}`)?.params).toHaveProperty('serviceTier', null)
     expect(server().calls.find(c => c.method === 'turn/start')?.params).toHaveProperty('serviceTier', null)
-    server().emit('turn/completed', { threadId: operation === 'fork' ? 'fork' : 'thread', turn: { id: 'turn1', status: 'completed' } })
+    server().emit('turn/completed', { threadId: operation === 'fork' ? 'fork' : 'original', turn: { id: 'turn1', status: 'completed' } })
     await stream
   })
   it('refreshes sandbox and approval policy when the host changes permissions between turns', async () => {
@@ -266,21 +452,23 @@ describe('native Codex conversation', () => {
     const first = collect(session.stream(options()))
     await started(server)
     server().item('completed', { type: 'commandExecution', id: 'done', command: 'completed', aggregatedOutput: 'kept', exitCode: 0 })
-    await first
+    const doneId = mirrorCallId(await first)
     server().ask('item/commandExecution/requestApproval', 'pending', { command: 'pending' })
     const next = collect(session.stream(options([])))
-    await next
+    const pendingId = mirrorCallId(await next)
+    expect(pendingId).not.toBe(doneId)
     let lateAnswer!: (answer: 'allowed-once') => void
     const ask = vi.fn<AskFn>(() => new Promise(resolve => { lateAnswer = resolve }))
-    const waiting = session.waitForTool('thread:pending', ask, new AbortController().signal)
+    const waiting = session.waitForTool(pendingId, ask, new AbortController().signal)
     await vi.waitFor(() => expect(ask).toHaveBeenCalledOnce())
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ callId: pendingId }), expect.any(AbortSignal))
     server().onInterrupt = async () => { server().end('interrupted'); return {} }
     fullAccess = true
     await session.refreshPermissions()
     expect(ask.mock.calls[0]?.[1].aborted).toBe(true)
     expect((await waiting).isError).toBe(true)
     lateAnswer('allowed-once')
-    expect(await session.waitForTool('thread:done', vi.fn(), new AbortController().signal)).toEqual({ text: 'kept', isError: false })
+    expect(await session.waitForTool(doneId, vi.fn(), new AbortController().signal)).toEqual({ text: 'kept', isError: false })
     await Promise.resolve()
     expect(server().answers).toEqual([{ id: 'req-0', result: { decision: 'cancel' } }])
     server().end()
@@ -352,17 +540,17 @@ describe('native Codex conversation', () => {
   it('coalesces preset knob events and does not initialize or revive disposed sessions', async () => {
     const { session, server } = setup()
     const refresh = vi.spyOn(session, 'refreshPermissions').mockResolvedValue()
-    const agent = { session: { header: { cwd: '/workspace' } } } as Agent
+    const agent = { id: 'dsh', session: { id: 'dsh', header: { cwd: '/workspace' } } } as Agent
     const createSession = vi.fn(() => session)
     const registry = new SessionRegistry({ getAgent: () => agent, ask: vi.fn(), warn: vi.fn(), createSession })
-    registry.observeEvent('dsh', { type: 'sandbox/mode' })
+    registry.observeEvent(agent.session, { type: 'sandbox/mode' })
     expect(createSession).not.toHaveBeenCalled()
     registry.resolveSession('dsh')
-    for (const type of ['permission/preset', 'sandbox/mode', 'approval/policy']) registry.observeEvent('dsh', { type })
+    for (const type of ['permission/preset', 'sandbox/mode', 'approval/policy']) registry.observeEvent(agent.session, { type })
     await Promise.resolve()
     expect(refresh).toHaveBeenCalledOnce()
     expect(server()).toBeUndefined()
-    registry.observeEvent('dsh', { type: 'sandbox/mode' })
+    registry.observeEvent(agent.session, { type: 'sandbox/mode' })
     await registry.disposeAll()
     expect(refresh).toHaveBeenCalledOnce()
   })
@@ -444,13 +632,13 @@ describe('native Codex conversation', () => {
   it('steers exactly once and never resubmits the acknowledged message as queued input', async () => {
     const { session, server } = setup()
     const first = collect(session.stream(options())); await started(server)
-    server().item('started', { type: 'commandExecution', id: 'cmd' }); await first
+    server().item('started', { type: 'commandExecution', id: 'cmd' }); const callId = mirrorCallId(await first)
     await session.steer('u2', 'focus on tests')
     await session.steer('u2', 'focus on tests')
     expect(server().calls.filter(c => c.method === 'turn/steer')).toHaveLength(1)
     expect(session.state.steering).toMatchObject({ id: 'u2', turnId: 'turn1', status: 'accepted' })
     server().item('completed', { type: 'commandExecution', id: 'cmd', exitCode: 0 })
-    await session.waitForTool('thread:cmd', vi.fn(), new AbortController().signal)
+    await session.waitForTool(callId, vi.fn(), new AbortController().signal)
     const next = collect(session.stream(options([user('u2')])))
     server().end(); await next
     expect(server().calls.filter(c => c.method === 'turn/start')).toHaveLength(1)
@@ -494,10 +682,10 @@ describe('native Codex conversation', () => {
     const save = vi.fn(() => new Promise<typeof image>(resolve => { finishSave = () => resolve(image) }))
     const { session, server } = setup({ imageStore: () => ({ maxBytes: 1024, save }) })
     const first = collect(session.stream(options())); await started(server)
-    server().item('completed', { type: 'imageGeneration', id: 'image', status: 'completed', result: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a7XcAAAAASUVORK5CYII=' })
-    await first
+    server().item('completed', { type: 'imageGeneration', id: 'image', status: 'completed', result: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' })
+    const callId = mirrorCallId(await first)
     await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1))
-    const waiting = session.waitForTool('thread:image', vi.fn(), new AbortController().signal)
+    const waiting = session.waitForTool(callId, vi.fn(), new AbortController().signal)
     server().end(); finishSave()
     expect(await waiting).toMatchObject({ isError: false, images: [image] })
     await collect(session.stream(options([])))
@@ -516,14 +704,14 @@ describe('native Codex conversation', () => {
     const first = collect(session.stream(options())); await started(server)
     server().childTurns.set('child', [{ id: 'child-turn', status: 'inProgress', items: [{ type: 'agentMessage', text: 'reviewing' }] }])
     server().item('started', { type: 'collabAgentToolCall', id: 'spawn', tool: 'spawnAgent', senderThreadId: 'thread', receiverThreadIds: ['child'], agentsStates: { child: { status: 'running' } } })
-    await first
+    const callId = mirrorCallId(await first)
     expect(session.state.agents.child).toMatchObject({ parentThreadId: 'thread', status: 'running' })
     await expect(session.agentDetail('unrelated', options([]))).rejects.toThrow('已知')
     expect(await session.agentDetail('child', options([]))).toContain('reviewing')
     await session.agentInput('child', 'focus on tests', options([]))
     expect(server().calls.at(-1)).toMatchObject({ method: 'turn/steer', params: { threadId: 'child', expectedTurnId: 'child-turn', input: [{ text: 'focus on tests' }] } })
     server().item('completed', { type: 'collabAgentToolCall', id: 'spawn', tool: 'spawnAgent' })
-    await session.waitForTool('thread:spawn', vi.fn(), new AbortController().signal)
+    await session.waitForTool(callId, vi.fn(), new AbortController().signal)
     const next = collect(session.stream(options([])))
     server().end(); await next
     expect(server().calls.some(c => c.method === 'turn/interrupt' && c.params.threadId === 'child')).toBe(true)
@@ -547,7 +735,9 @@ describe('native Codex conversation', () => {
     expect(server().calls.findLast(c => c.method === 'thread/goal/set')?.params).toMatchObject({ origin: 'automatic', status: 'paused' })
     expect(server().calls.findLast(c => c.method === 'thread/goal/set')?.params).not.toHaveProperty('objective')
     server().emit('turn/started', { turn: { id: 'unmanaged-continuation' } })
-    await vi.waitFor(() => expect(server().calls.some(c => c.method === 'turn/interrupt' && c.params.turnId === 'unmanaged-continuation')).toBe(true))
+    // A paused goal and an unsolicited turn id are not proof of authority to interrupt it.
+    expect(session.state.diagnostics.some(entry => entry.id === 'unownedTurn')).toBe(true)
+    expect(server().calls.some(c => c.method === 'turn/interrupt' && c.params.turnId === 'unmanaged-continuation')).toBe(false)
     await session.goal('clear', options([]))
     expect(session.state.goal).toBeNull()
   })
@@ -606,10 +796,12 @@ describe('native Codex conversation', () => {
     await started(server)
     usage(sample(100, 10), sample(100, 10))
     server().item('started', { type: 'commandExecution', id: 'cmd', command: 'pwd' })
-    expect((await first).some(c => c.type === 'usage')).toBe(false)
+    const chunks = await first
+    expect(chunks.some(c => c.type === 'usage')).toBe(false)
+    const callId = mirrorCallId(chunks)
     usage(sample(300, 30), sample(200, 20))
     server().item('completed', { type: 'commandExecution', id: 'cmd', exitCode: 0 })
-    await session.waitForTool('thread:cmd', vi.fn(), new AbortController().signal)
+    await session.waitForTool(callId, vi.fn(), new AbortController().signal)
     const second = collect(session.stream(options([user('u2')])))
     server().end()
     await vi.waitFor(() => expect(server().counter).toBe(2))
@@ -710,13 +902,14 @@ describe('native Codex conversation', () => {
     server().item('started', command)
     const chunks = await first
     expect(chunks.at(-1)).toMatchObject({ reason: { kind: 'tool-calls' } })
-    expect(chunks.find(c => c.type === 'block-end')).toMatchObject({ block: { name: 'codex_tool', id: 'thread:cmd' } })
+    const callId = mirrorCallId(chunks)
+    expect(chunks.find(c => c.type === 'block-end')).toMatchObject({ block: { name: 'codex_tool', id: callId } })
     server().ask('item/commandExecution/requestApproval', 'cmd', { command: 'git status', proposedExecpolicyAmendment: ['git'] })
     const ask = vi.fn(async () => 'allowed-once' as const)
-    const waited = session.waitForTool('thread:cmd', ask, new AbortController().signal)
+    const waited = session.waitForTool(callId, ask, new AbortController().signal)
     await vi.waitFor(() => expect(server().answers).toHaveLength(1))
     expect(server().answers[0]?.result).toEqual({ decision: 'accept' })
-    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ callId: 'thread:cmd' }), expect.any(AbortSignal))
+    expect(ask).toHaveBeenCalledWith(expect.objectContaining({ callId }), expect.any(AbortSignal))
     server().item('completed', { ...command, status: 'completed', aggregatedOutput: 'clean', exitCode: 0 })
     expect(await waited).toEqual({ text: 'clean', isError: false })
     const next = collect(session.stream(options([])))
@@ -732,8 +925,8 @@ describe('native Codex conversation', () => {
     const first = collect(session.stream(options()))
     await started(server)
     server().ask('item/tool/requestUserInput', 'question', { questions: [{ id: 'choice', question: 'Which?', header: 'Choice', options: [{ label: 'A', description: 'First' }] }] })
-    await first
-    const result = await session.waitForTool('thread:question', vi.fn(), new AbortController().signal)
+    const callId = mirrorCallId(await first)
+    const result = await session.waitForTool(callId, vi.fn(), new AbortController().signal)
     expect(result.isError).toBe(false)
     expect(server().answers[0]?.result).toEqual({ answers: { choice: { answers: ['A', 'extra'] } } })
     expect(askQuestion).toHaveBeenCalledWith([expect.objectContaining({ id: 'choice', question: 'Which?' })], expect.any(AbortSignal))
@@ -744,12 +937,19 @@ describe('native Codex conversation', () => {
     const { session, server } = setup()
     const first = collect(session.stream(options()))
     await started(server)
+    server().childParents.set('child', 'thread')
+    server().childTurns.set('child', [{ id: 'child-turn', status: 'inProgress' }])
+    server().emit('thread/started', { thread: { id: 'child', parentThreadId: 'thread', status: { type: 'active' } } })
+    server().emit('turn/started', { threadId: 'child', turn: { id: 'child-turn', status: 'inProgress' } })
     server().item('started', { type: 'collabAgentToolCall', id: 'agent', tool: 'wait' })
-    await first
+    const callId = mirrorCallId(await first)
+    server().emit('item/started', { threadId: 'child', turnId: 'child-turn', item: { type: 'fileChange', id: 'edit', status: 'inProgress',
+      changes: [{ path: '/workspace/example.txt', kind: { type: 'add' }, diff: 'test' }] } })
     server().ask('item/fileChange/requestApproval', 'edit', { threadId: 'child', turnId: 'child-turn' })
     const ask = vi.fn<AskFn>(async () => 'rejected' as const)
-    const waiting = session.waitForTool('thread:agent', ask, new AbortController().signal)
+    const waiting = session.waitForTool(callId, ask, new AbortController().signal)
     await vi.waitFor(() => expect(server().answers).toHaveLength(1))
+    expect(ask).toHaveBeenCalledOnce()
     expect(ask.mock.calls[0]?.[0]).not.toHaveProperty('callId')
     expect(server().answers[0]?.result).toEqual({ decision: 'decline' })
     server().item('completed', { type: 'collabAgentToolCall', id: 'agent', status: 'completed' })
@@ -773,7 +973,7 @@ describe('native Codex conversation', () => {
       expect(Object.keys(session.state.agents)).toEqual(owner === 'parent' ? [] : ['child'])
       expect(Object.keys(session.state.tools)).toEqual(owner === 'parent' ? [] : ['tool'])
       expect(session.state.diff).toEqual(owner === 'parent' ? undefined : state.diff)
-      server().emit('turn/completed', { threadId: owner === 'parent' ? 'fork' : 'thread', turn: { id: 'turn1', status: 'completed' } })
+      server().emit('turn/completed', { threadId: owner === 'parent' ? 'fork' : 'old-thread', turn: { id: 'turn1', status: 'completed' } })
       await result
     }
   })
@@ -844,9 +1044,9 @@ describe('native Codex conversation', () => {
     const first = collect(session.stream(options()))
     await started(server)
     server().item('started', { type: 'commandExecution', id: 'cmd', command: 'pwd' })
-    await first
+    const callId = mirrorCallId(await first)
     server().item('completed', { type: 'commandExecution', id: 'cmd', exitCode: 0, aggregatedOutput: '/workspace' })
-    await session.waitForTool('thread:cmd', vi.fn(), new AbortController().signal)
+    await session.waitForTool(callId, vi.fn(), new AbortController().signal)
     const second = collect(session.stream(options([user('u2', [{ type: 'text', text: 'follow up' }])])))
     await vi.waitFor(() => expect(server().calls.filter(c => c.method === 'turn/start')).toHaveLength(1))
     server().end()
@@ -871,8 +1071,9 @@ describe('native Codex conversation', () => {
   it('replaces a failed process only after teardown, resumes its checkpoint and never replays submitted input', async () => {
     let durable = initialNativeState()
     const created: ReturnType<typeof setup>[] = []
+    const agent = { id: 'dsh', session: { id: 'dsh', header: { cwd: '/workspace' } } } as Agent
     const registry = new SessionRegistry({
-      getAgent: () => ({ session: { header: { cwd: '/workspace' } } }) as Agent,
+      getAgent: () => agent,
       ask: async () => 'unavailable', warn: vi.fn(),
       createSession: (_agent, _id, _cwd, start) => {
         const entry = setup({ ...start, nativeState: durable, publishNativeState: state => { durable = structuredClone(state) } })

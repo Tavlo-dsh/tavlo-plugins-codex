@@ -172,7 +172,12 @@ describe('Plan command confirmation', () => {
     const followup = vi.fn()
     const agent = { status: 'idle', model: { current: () => ({ provider: 'codex', model: 'model', reasoningEffort: 'high' }) }, followup } as unknown as Agent
     const setMode = vi.fn(async (mode: 'default' | 'plan') => { state.mode.selected = mode })
-    const definition = codexCommand({ state: () => state, resolve: () => ({ setMode }) as never, rename: () => '' })
+    const control = { setMode, async executePlan(_request: unknown, valid: () => boolean, submit: () => void) {
+      await setMode('default')
+      if (!valid()) throw new Error('invalid command owner')
+      submit()
+    } }
+    const definition = codexCommand({ state: () => state, resolve: () => control as never, rename: () => '' })
     const invoke = (rawInput: string) => definition.handler({ agent, rawInput, signal: new AbortController().signal, attachments: [] } as unknown as CommandInvocation)
     return { invoke, setMode, followup, state }
   }

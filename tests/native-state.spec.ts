@@ -4,7 +4,13 @@ import { checkSessionLog, SessionId, type SessionHeader } from '@deepseek-ai/dsh
 import { ArraySessionData, SessionDataService, type SessionDataCreateOptions } from '@deepseek-ai/dsh-session-data'
 import { appendPluginRecord, Session } from '@deepseek-ai/dsh-session-store'
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection'
-import { foldNativeState, initialNativeState, nativeStateProjection, nativeStateProjectionWithDefaults, publishNativeState, STATE_RECORD } from '../src/native-state.ts'
+import { foldNativeState, initialNativeState, nativeStateProjection, nativeStateProjectionWithDefaults, legacyStatePatch, STATE_RECORD, type NativeState } from '../src/native-state.ts'
+
+// Only a test fixture can manufacture 0.2.4 records. Runtime reads them but never appends them.
+function publishNativeState(session: Session, state: NativeState, previous: NativeState): void {
+  const patch = legacyStatePatch(state, previous)
+  if (patch) appendPluginRecord(session, 'plugin:tavlo-codex/state-patch', patch)
+}
 
 class TestSessionData extends SessionDataService {
   protected async createData(header: SessionHeader, options: SessionDataCreateOptions) {
@@ -83,10 +89,61 @@ describe('native state through real DSH persistence and projections', () => {
       expect(handle.stateOf(reopened)).toStrictEqual(state)
     } finally { await ctx.fiber.dispose() }
   })
-  it('ignores malformed old records without changing the last known state', () => {
-    const previous = initialNativeState()
+  it('marks a malformed old record untrusted without changing the last known fields or mutating the input', () => {
+    const previous = { ...initialNativeState(), threadId: 'known-thread' }
+    const original = structuredClone(previous)
     const malformed = { type: 'plugin:tavlo-codex/state', ignorable: true, data: { version: 99 }, seq: 0, time: 0 } as never
-    expect(foldNativeState(previous, malformed)).toBe(previous)
+    const result = foldNativeState(Object.freeze(previous), malformed)
+    expect(previous).toStrictEqual(original)
+    expect(result).toStrictEqual({ ...original, untrusted: true })
+  })
+  it.each([STATE_RECORD, 'plugin:tavlo-codex/state-patch'] as const)('keeps %s corruption untrusted across valid updates and replay', async recordType => {
+    const ctx = new Context()
+    try {
+      await ctx.plugin(TestSessionData)
+      await ctx.plugin(SessionProjectionRegistry)
+      const handle = await ctx.sessionProjections.register(nativeStateProjection)
+      const session = await createSession(ctx, 'corrupt-legacy')
+      const lastGood = { ...initialNativeState(), threadId: 'known-thread', dshSessionId: session.id, turnId: 'turn' }
+      const fileId = `tavlo_${'a'.repeat(64)}`
+      lastGood.tools[fileId] = { threadId: 'known-thread', turnId: 'turn', itemId: 'file', type: 'fileChange',
+        status: 'completed', output: 'known-output', truncated: false, messages: [] }
+      const withDiff = { ...lastGood, diff: { turnId: 'turn', text: 'known-diff', truncated: false } }
+      appendPluginRecord(session, STATE_RECORD, withDiff)
+      expect(handle.stateOf(session)).toStrictEqual(withDiff)
+
+      const marker = 'synthetic-corrupt-content'
+      const badData = recordType === STATE_RECORD
+        ? { ...withDiff, threadId: marker, version: 99 }
+        : { tools: { [fileId]: null }, diff: { turnId: 'turn', text: marker, truncated: 'not-a-boolean' } }
+      appendPluginRecord(session, recordType, badData as never)
+      const tainted = handle.stateOf(session)
+      expect(tainted).toStrictEqual({ ...withDiff, untrusted: true })
+      const wire = ctx.sessionProjections.snapshot(session).values.tavloCodex
+      expect(wire?.diff?.text).toBe('known-diff')
+      expect(wire?.files).toMatchObject([{ callId: fileId }])
+      expect(wire).not.toHaveProperty('untrusted')
+      expect(JSON.stringify([tainted, wire])).not.toContain(marker)
+
+      const checkpoint = nativeStateProjection.stateSchema.parse(JSON.parse(JSON.stringify(tainted)))
+      expect(checkpoint).toStrictEqual(tainted)
+      expect(legacyStatePatch(withDiff, checkpoint)).toBeUndefined()
+      expect(legacyStatePatch(checkpoint, withDiff)).toBeUndefined()
+      const updated = { ...lastGood, tools: {}, usage: { ...lastGood.usage, consumed: { ...lastGood.usage.consumed, totalTokens: 50 } } }
+      const prefixLength = session.snapshotEvents().length
+      publishNativeState(session, updated, withDiff)
+      expect(handle.stateOf(session)).toStrictEqual({ ...updated, untrusted: true })
+      const replaced = { ...updated, turnId: 'new-turn' }
+      appendPluginRecord(session, STATE_RECORD, replaced)
+      const expected = { ...replaced, untrusted: true }
+      expect(handle.stateOf(session)).toStrictEqual(expected)
+      expect(session.snapshotEvents().slice(prefixLength).reduce(foldNativeState, checkpoint)).toStrictEqual(expected)
+
+      const restored = await createSession(ctx, 'corrupt-legacy-restored', session)
+      expect(handle.stateOf(restored)).toStrictEqual(expected)
+      expect(restored.readonlyView().getState('tavloCodex')).toMatchObject({ meta: { stateVersion: 13, error: false } })
+      expect(restored.surface.nodes).toHaveLength(0)
+    } finally { await ctx.fiber.dispose() }
   })
   it('loads pre-Fast records with inherited speed instead of dropping their state', () => {
     const previous = initialNativeState()

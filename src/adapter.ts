@@ -40,7 +40,7 @@ export interface AdapterDeps {
   /** The live Codex session for a DSH session; throws when it cannot run. */
   resolveSession(sessionId: string): CodexSession
   /** Ids of the user messages in the session's open turn. */
-  currentTurnMessageIds(sessionId: string): ReadonlySet<string>
+  currentTurnMessageIds(sessionId: string, expected: CodexSession): ReadonlySet<string>
 }
 
 /** Routes DSH model requests to Codex sessions. */
@@ -106,7 +106,8 @@ export class CodexAdapter extends LlmAdapter {
       signal,
       model,
       reasoningEffort,
-      currentTurnMessageIds: this.deps.currentTurnMessageIds(sessionId),
+      currentTurnMessageIds: this.deps.currentTurnMessageIds(sessionId, session),
+      textOnlyImages: !this.deps.catalog.modalities(model).includes('image'),
     })
   }
 }

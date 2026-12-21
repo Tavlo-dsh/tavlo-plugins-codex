@@ -8,8 +8,11 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 import type {} from '@deepseek-ai/dsh-agent'
 import type { NS } from './locales.ts'
 import { speedView } from './speed-view.ts'
+import { useNativeView, type mountNativeViews } from './native-view.ts'
+import type { NativeView } from '../native-state.ts'
 
 export interface FastToggleInjected {
+  views?: ReturnType<typeof mountNativeViews>
   directory: ModelSelectInjected['directory']
   selectFast(enabled: boolean): Promise<void>
 }
@@ -18,15 +21,14 @@ export type FastToggleProps = Pick<PropsRuntime<'conversation.input.right'>,
   & PropsLocale<typeof NS> & FastToggleInjected
 
 export function FastToggle(props: FastToggleProps) {
-  return <SessionFastToggle key={props.sessionId} {...props} />
+  const state = useNativeView(props)
+  return state ? <SessionFastToggle key={props.sessionId} {...props} state={state} /> : null
 }
 
-function SessionFastToggle({ useProjection, useSession, useAccess, directory, selectFast, t }: FastToggleProps) {
-  const state = useProjection('tavloCodex')
+function SessionFastToggle({ state, useProjection, useSession, useAccess, directory, selectFast, t }: FastToggleProps & { state: NativeView }) {
   const selection = useProjection('modelSelection')
   const models = useSyncExternalStore(listener => directory.subscribe(listener), () => directory.getSnapshot())
   const running = useSession(snapshot => snapshot.running)
-  const unavailable = useSession(snapshot => snapshot.subagent !== null || snapshot.removed || snapshot.openState !== 'open')
   const writable = useAccess('commands/execute')
   const [pending, setPending] = useState(false)
   const [failure, setFailure] = useState<{ seq: number; text: string } | null>(null)
@@ -35,7 +37,7 @@ function SessionFastToggle({ useProjection, useSession, useAccess, directory, se
   const submitting = useRef(false)
   const mounted = useRef(true)
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
-  if (!state || (selection?.next ?? models.current ?? selection?.lastUsed)?.provider !== 'codex' || unavailable) return null
+  if ((selection?.next ?? models.current ?? selection?.lastUsed)?.provider !== 'codex') return null
 
   const { checked, inherited } = speedView(state)
   const disabled = running || pending || models.pending !== null || !writable

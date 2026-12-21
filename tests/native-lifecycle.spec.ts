@@ -47,7 +47,7 @@ describe('read-only child reconciliation', () => {
   })
   it('restores unloaded in-progress history as disconnected without reactivating it', async () => {
     const f = fixture(); f.add('child'); f.threads.get('child')!.status.type = 'notLoaded'
-    await f.lifecycle.stop(AbortSignal.timeout(1000))
+    await expect(f.lifecycle.stop(AbortSignal.timeout(1000))).rejects.toThrow('未确认')
     expect(f.state().agents.child).toMatchObject({ status: 'connectionLost', activeTurnId: '' })
     expect(f.request.mock.calls.some(([method]) => method === 'turn/interrupt' || method === 'thread/resume')).toBe(false)
   })
