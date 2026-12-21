@@ -47,11 +47,14 @@ class FakeServer implements AppServer {
   childParents = new Map<string, string>()
   onSteer?: () => Promise<unknown>
   onInterrupt?: (params: Record<string, unknown>) => Promise<unknown>
+  onTerminals?: () => Promise<unknown>
   onSettings?: (params: Record<string, unknown>) => Promise<unknown>
   onName?: (params: Record<string, unknown>) => Promise<unknown>
   constructor(readonly handlers: ServerHandlers) {}
   async request(method: string, params: Record<string, unknown>): Promise<unknown> {
     this.calls.push({ method, params })
+    if (method === 'thread/backgroundTerminals/list' && this.onTerminals) return this.onTerminals()
+    if (method === 'thread/backgroundTerminals/terminate') return { terminated: true }
     if (method === 'turn/interrupt' && this.onInterrupt) return this.onInterrupt(params)
     if (method === 'turn/interrupt' && params.threadId !== 'thread') {
       this.childTurns.set(String(params.threadId), [{ id: params.turnId, status: 'interrupted' }])
@@ -133,6 +136,91 @@ function hostGoalFixture() {
     },
   }
 }
+
+describe('scoped cancellation of a running unified command', () => {
+  const command = { type: 'commandExecution', id: 'item', status: 'inProgress', source: 'unifiedExecStartup', processId: 'p7', cwd: '/workspace', command: 'clock' }
+  const row = { itemId: 'item', processId: 'p7', cwd: '/workspace', command: 'wrapped clock', osPid: 900 }
+  const list = 'thread/backgroundTerminals/list', terminate = 'thread/backgroundTerminals/terminate'
+  async function running(extra = {}, deps: Partial<CodexSessionDeps> = {}) {
+    const { session, server } = setup({ cancelGraceMs: 1000, ...deps })
+    const result = collect(session.stream(options()))
+    await started(server)
+    const peer = server()
+    peer.onTerminals = async () => ({ data: [row], nextCursor: null })
+    peer.item('started', { ...command, ...extra })
+    await result
+    const stops = () => peer.calls.filter(c => c.method.endsWith('/terminate') || c.method.endsWith('/clean'))
+    return { session, peer, stops }
+  }
+  const tick = () => new Promise<void>(resolve => setImmediate(resolve))
+  it('requires both native acknowledgements, uses only the matching id once and does not synthesize tool success', async () => {
+    const { session, peer, stops } = await running()
+    const ack = Promise.withResolvers<object>()
+    peer.onInterrupt = () => ack.promise
+    peer.onTerminals = async () => ({ data: [{ ...row, itemId: 'other', processId: 'old' }, row], nextCursor: null })
+    session.abandonTurn(); session.abandonTurn(); peer.end('interrupted'); await tick()
+    expect(stops()).toEqual([])
+    ack.resolve({}); await tick(); peer.end('interrupted'); await tick()
+    expect(peer.calls.filter(c => c.method === list)).toHaveLength(1)
+    expect(stops()).toEqual([{ method: terminate, params: { threadId: 'thread', processId: 'p7' } }])
+    expect(Object.values(session.state.tools)[0]?.status).toBe('waiting')
+    peer.item('completed', { ...command, status: 'failed', exitCode: 1 })
+    expect(Object.values(session.state.tools)[0]?.status).toBe('failed')
+  })
+  it.each(['natural', 'other', 'cwd', 'reused', 'page', 'duplicate', 'ended', 'interaction', 'secret', 'host', 'many', 'unsupported',
+    'unowned', 'no-id', 'changed', 'deferred', 'foreign-row', 'bad-list', 'lost-ack', 'hidden-row', 'other-source'])(
+    'does not stop an unproven terminal: %s', async scenario => {
+      const { session, peer, stops } = await running(scenario === 'interaction' ? { source: 'unifiedExecInteraction' }
+        : scenario === 'secret' ? { isSecret: true } : scenario === 'no-id' ? { processId: null }
+          : scenario === 'other-source' ? { source: 'agent' } : {})
+      if (scenario === 'lost-ack') peer.onInterrupt = async () => { throw new RpcError(-32601, 'no ack') }
+      if (scenario === 'ended') peer.item('completed', { ...command, status: 'completed', exitCode: 0 })
+      if (scenario === 'deferred') peer.item('completed', { ...command, outputDeferred: true })
+      if (scenario === 'many') peer.item('started', { ...command, id: 'b', processId: 'p8' })
+      if (scenario === 'changed') peer.item('started', { ...command, processId: 'changed' })
+      peer.onTerminals = async () => {
+        if (scenario === 'unsupported') throw new RpcError(-32601, 'unsupported')
+        if (scenario === 'foreign-row') return { data: [{ ...row, threadId: 'other' }], nextCursor: null }
+        if (scenario === 'hidden-row') return { data: [{ ...row, isSecret: true }], nextCursor: null }
+        if (scenario === 'bad-list') return { data: [null, row], nextCursor: null }
+        if (scenario === 'unowned') peer.emit('turn/started', { turn: { id: 'foreign', status: 'inProgress' } })
+        const match = scenario === 'other' ? { ...row, itemId: 'old' } : scenario === 'cwd' ? { ...row, cwd: '/elsewhere' }
+          : scenario === 'reused' ? { ...row, processId: 'other' } : row
+        return { data: scenario === 'duplicate' ? [row, { ...row, itemId: 'other' }] : [match], nextCursor: scenario === 'page' ? 'more' : null }
+      }
+      if (scenario === 'host') session.hostTurnEnded()
+      else session.abandonTurn()
+      peer.end(scenario === 'natural' ? 'completed' : 'interrupted'); await tick()
+      expect(stops()).toEqual([]); expect(peer.closed).toBe(false)
+      if (scenario === 'unsupported' || scenario === 'lost-ack') expect(session.state.diagnostics.some(d => d.id === 'terminalStop')).toBe(true)
+    })
+  it('never treats a settings transition as an explicit terminal stop', async () => {
+    let sandbox = 'workspaceWrite'
+    const { session, peer, stops } = await running({}, { policy: () => ({ sandboxPolicy: { type: sandbox } }) })
+    peer.onInterrupt = async () => { peer.end('interrupted'); return {} }
+    sandbox = 'readOnly'; await session.refreshPermissions()
+    expect(peer.counter).toBe(2); expect(stops()).toEqual([])
+    expect(peer.calls.some(c => c.method === list)).toBe(false); peer.end()
+  })
+  it.each(['replaced', 'tool-end', 'deadline', 'next-turn'])('rechecks after waiting for the list: %s', async scenario => {
+    let current = true
+    const { session, peer, stops } = await running({}, { isCurrent: () => current, cancelGraceMs: scenario === 'deadline' ? 30 : 1000 })
+    const rows = Promise.withResolvers<object>()
+    peer.onTerminals = () => rows.promise
+    session.abandonTurn(); await tick(); expect(stops()).toEqual([])
+    peer.end('interrupted'); await tick(); expect(peer.calls.some(c => c.method === list)).toBe(true)
+    if (scenario === 'replaced') current = false
+    if (scenario === 'tool-end') peer.item('completed', { ...command, status: 'completed', exitCode: 0 })
+    if (scenario === 'deadline') await new Promise(resolve => setTimeout(resolve, 60))
+    const next = scenario === 'next-turn' ? collect(session.stream(options([user('u2')]))) : undefined
+    await tick(); expect(peer.counter).toBe(1)
+    rows.resolve({ data: [row], nextCursor: null }); await tick()
+    expect(peer.closed).toBe(false)
+    if (next) {
+      expect(stops()).toHaveLength(1); expect(peer.counter).toBe(2); peer.end(); await next
+    } else expect(stops()).toEqual([])
+  })
+})
 
 describe('title synchronization and live input', () => {
   it('allows first input and steer while the rc.4 fallback title has not returned', async () => {

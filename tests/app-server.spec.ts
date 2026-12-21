@@ -110,11 +110,12 @@ describe('app-server wire transport', () => {
     expect(c.terminate).toHaveBeenCalledOnce()
     await c.client.close()
   })
-  it('does not terminate an unrelated turn when title sync times out or replies late', async () => {
+  it.each(['thread/name/set', 'thread/backgroundTerminals/list', 'thread/backgroundTerminals/terminate'])(
+    'does not terminate an unrelated turn when %s times out or replies late', async method => {
     vi.useFakeTimers()
     const c = connection(1000)
     try {
-      const lost = expect(c.client.request('thread/name/set', { threadId: 't', name: 'fallback' })).rejects.toThrow('timed out')
+      const lost = expect(c.client.request(method, { threadId: 't' })).rejects.toThrow('timed out')
       await vi.advanceTimersByTimeAsync(500)
       const turn = c.client.request('turn/start', { threadId: 't' }).catch(error => error)
       await vi.advanceTimersByTimeAsync(500); await lost

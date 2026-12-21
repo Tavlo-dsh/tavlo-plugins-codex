@@ -177,6 +177,7 @@ export class CodexSession {
   private readonly lifetime = new AbortController()
   private cancellation: Promise<void> | undefined
   private finishCancellation: (() => void) | undefined
+  private terminalStop?: { call: Receipt; ack: PromiseWithResolvers<boolean>; controller: AbortController }
   private failure: Error | undefined
   private failureRead = false
   private nativeState: NativeState
@@ -738,7 +739,7 @@ export class CodexSession {
     if (!this.busy && this.handoff?.current() === false) this.permissionTransition?.abort()
     const update = this.hostGoalUpdates.then(async () => {
       const interrupted = this.busy && this.hostGoals.invalidated()
-      if (interrupted) this.abandonTurn()
+      if (interrupted) this.abandonTurn(false, false)
       await this.cancellation
       await Promise.all([this.goalBoundary, this.childrenBoundary])
       this.throwIfDead()
@@ -930,7 +931,7 @@ export class CodexSession {
   hostTurnEnded(): void {
     if (this.busy || this.permissionTransition) this.abandonTurn(true)
   }
-  abandonTurn(preserveQueue = false): void {
+  abandonTurn(preserveQueue = false, stopCommand = !preserveQueue): void {
     this.permissionTransition?.abort()
     this.permissionAbort.abort(new Error('Codex turn interrupted'))
     if (this.failure === undefined) this.pauseGoalAtBoundary()
@@ -959,8 +960,14 @@ export class CodexSession {
       this.queueRevocations.add(write)
       void write.finally(() => this.queueRevocations.delete(write))
     }
+    const call = stopCommand && !this.permissionBoundary && !this.interrupted && this.turnId && this.calls.singleTerminal(this.turnAbort.signal)
+    if (call && !call.closed) this.terminalStop = { call, ack: Promise.withResolvers<boolean>(), controller: new AbortController() }
     this.cancellation = new Promise(resolve => {
-      const timer = setTimeout(() => { this.die(new Error('Codex 停止回合超时，已结束进程。')); resolve() }, this.deps.cancelGraceMs)
+      const timer = setTimeout(() => {
+        if (this.busy) this.die(new Error('Codex 停止回合超时，已请求关闭连接；命令可能仍在执行，请核查。'))
+        else { this.warnTerminal(); this.completeCancellation() }
+        resolve()
+      }, this.deps.cancelGraceMs)
       timer.unref()
       this.finishCancellation = () => { clearTimeout(timer); resolve() }
     })
@@ -1376,6 +1383,9 @@ export class CodexSession {
     const hidden = existing?.restricted || this.hiddenItems.has(key) || restricted(item)
     if (hidden && existing && !existing.restricted) this.calls.restrict(existing)
     const terminal = end && terminalItem(item, snapshot)
+    // A repeated start, even during cancellation, cannot confer a second
+    // capability. A deferred completion can represent a released background job.
+    if (existing?.terminal && (!snapshot || terminal || hidden || item.outputDeferred === true || item.status !== 'inProgress')) existing.terminal = null
     if (hidden || terminal) this.invalidateApprovals(threadId, turnId, item.id)
     if (existing?.closed || this.cancellation || this.overloaded) {
       if (existing && terminal) this.calls.complete(existing, threadId, turnId, item)
@@ -1388,6 +1398,13 @@ export class CodexSession {
     if (call.kind !== item.type) { this.invalidateApprovals(threadId, turnId, item.id); this.calls.conflict(call); return }
     if (hidden) call.restricted = true
     if (!end && item.type === 'fileChange' && !call.evidence) this.bindFiles(call, threadId, turnId, item)
+    if (!child && !end && item.type === 'commandExecution' && call.terminal === undefined) {
+      const id = text(item.processId)
+      call.terminal = !hidden && !call.evidence && !call.outcome && item.source === 'unifiedExecStartup' &&
+        item.status === 'inProgress' && item.cwd === this.deps.cwd && !item.outputDeferred &&
+        /^[a-zA-Z0-9_-]{1,128}$/.test(id) && /^\S{1,256}$/u.test(item.id)
+        ? { processId: id, itemId: item.id } : null
+    }
     if (!existing || call.progressOnly) {
       call.progressOnly = false
       const visible = hidden ? { id: item.id, type: item.type, isSecret: true } : item
@@ -1464,6 +1481,7 @@ export class CodexSession {
     const frame = { method, params: p }
     const identity = this.frameTurn(frame)
     if (isRoot && scoped && !identity) return
+    if (isRoot && method === 'turn/started' && identity !== this.turnId) this.terminalStop?.controller.abort()
     if (method === 'turn/completed' && !['completed', 'interrupted', 'failed'].includes(text(record(p.turn).status))) return
     if (isRoot && method === 'turn/completed' && this.closedTurns.has(identity)) {
       // A repeated, richer snapshot may resolve *registered* calls but must
@@ -1670,7 +1688,10 @@ export class CodexSession {
       this.childTurns.clear()
       const permissionBoundary = this.permissionBoundary
       if (permissionBoundary && permissionBoundary.turnId === this.turnId) permissionBoundary.completed(text(turn.status))
-      if (this.cancellation !== undefined) this.completeCancellation()
+      if (this.cancellation !== undefined) {
+        if (this.terminalStop && turn.status === 'interrupted' && !hidden) void this.stopInterruptedTerminal(identity)
+        else this.completeCancellation()
+      }
       else if (permissionBoundary && permissionBoundary.turnId === this.turnId && turn.status === 'interrupted') {
         // Keep the DSH operation open; syncPermissions will resume this thread
         // without resending the user's input or discarding completed tools.
@@ -1907,19 +1928,64 @@ export class CodexSession {
   private interrupt(): void {
     if (!this.turnId || !this.server || !this.busy || this.interrupted || this.permissionBoundary?.turnId === this.turnId) return
     this.interrupted = true
-    void this.sendInterrupt(this.turnId).catch(() => this.deps.warn('Codex 中断未确认，请核查原生记录。'))
+    const stop = this.terminalStop
+    void this.sendInterrupt(this.turnId).then(ack => stop?.ack.resolve(ack), () => {
+      stop?.ack.resolve(false)
+      this.deps.warn('Codex 中断未确认，请核查原生记录。')
+    })
   }
-  private async sendInterrupt(turn: string): Promise<void> {
+  private async sendInterrupt(turn: string): Promise<boolean> {
     const ops = this.deps.operations, operation = this.activeOperation
     if (ops) {
       if (!operation) throw new Error('缺少中断操作所有者。')
       await ops.cancel(operation)
       if (!await ops.claimInterrupt(operation, turn)) throw new Error('未取得当前操作的中断许可。')
     }
-    if (this.failure || !this.busy || turn !== this.turnId || operation !== this.activeOperation || this.deps.isCurrent?.() === false) return
+    if (this.failure || !this.busy || turn !== this.turnId || operation !== this.activeOperation || this.deps.isCurrent?.() === false) return false
     await this.server!.request('turn/interrupt', { threadId: this.threadId, turnId: turn })
+    return true
+  }
+  private warnTerminal(): void {
+    try {
+      if (!this.failure && this.deps.isCurrent?.() !== false) this.diagnostics.set({ id: 'terminalStop', kind: 'terminalStop', severity: 'warning',
+        message: '回合已中断，但未确认命令退出。请核查原生终端和实际产物，切勿直接重试。' })
+    } catch { /* a disposed projection must not retain the cancellation barrier */ }
+  }
+  /** Codex can acknowledge interruption and leave unified exec running. Wait for
+   * both receipts before checking one exact ownership pair. No OS PID, command
+   * string matching, thread-wide cleanup or retries. A terminate receipt is not
+   * an item result: only the ordinary late tool path can settle that receipt. */
+  private async stopInterruptedTerminal(turn: string): Promise<void> {
+    const stop = this.terminalStop!, { call, controller: { signal } } = stop
+    const server = this.server!, threadId = this.threadId!, terminal = call.terminal
+    const current = () => this.terminalStop === stop && !signal.aborted && !this.failure && !this.busy && !this.independent && !this.controlling &&
+      this.server === server && this.threadId === threadId && this.turnId === turn && this.deps.isCurrent?.() !== false &&
+      call.terminal === terminal && this.calls.singleTerminal(this.turnAbort.signal) === call
+    let confirmed = false
+    try {
+      if (!terminal || !await untilAborted(stop.ack.promise, signal) || !current()) return
+      const result = record(await untilAborted(server.request('thread/backgroundTerminals/list', { threadId, limit: 8 }), signal))
+      if (restricted(result) || !Array.isArray(result.data) || result.data.length > 8 || result.nextCursor !== null) return
+      const { itemId, processId } = terminal
+      const rows = result.data.map(record)
+      if (rows.some(row => !text(row.itemId) || !text(row.processId) || !text(row.cwd) || restricted(row) ||
+        (row.threadId !== undefined && row.threadId !== threadId) || (row.turnId !== undefined && row.turnId !== turn))) return
+      const matches = rows.filter(row => row.itemId === itemId || row.processId === processId)
+      if (matches.length !== 1 || matches[0]?.itemId !== itemId || matches[0].processId !== processId ||
+        matches[0].cwd !== this.deps.cwd || !current()) return
+      const reply = await untilAborted(server.request('thread/backgroundTerminals/terminate', { threadId, processId }), signal)
+      confirmed = record(reply).terminated === true
+    } catch { /* unsupported, timed out or superseded; no fallback */ }
+    finally {
+      if (this.terminalStop === stop) {
+        if (!confirmed && !call.evidence) this.warnTerminal()
+        this.completeCancellation()
+      }
+    }
   }
   private completeCancellation(): void {
+    this.terminalStop?.controller.abort()
+    this.terminalStop = undefined
     this.finishCancellation?.()
     this.finishCancellation = undefined
     this.cancellation = undefined

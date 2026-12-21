@@ -31,6 +31,8 @@ export interface Receipt {
   progressOnly?: boolean
   /** Child evidence is strictly observational; it owns neither a host card nor an attachment. */
   childProgressKey?: string
+  /** Live only. Null permanently disqualifies a duplicate, hidden or finished item. */
+  terminal?: { readonly itemId: string; readonly processId: string } | null
   fileScope?: { readonly targets: readonly string[]; readonly fingerprint: string }
   restricted?: boolean
   suppressMirror?: boolean
@@ -287,9 +289,22 @@ export class ToolResults {
       () => finish({ ...outcome, text: `${outcome.text}\n图片预览不可用：未能安全导入附件。` }))
   }
 
+  /** Only the current root turn may own the one outstanding startup. Never
+   * reconstruct this capability from persisted progress, snapshots or output. */
+  singleTerminal(turn: AbortSignal): Receipt | undefined {
+    let candidate: Receipt | undefined
+    for (const r of this.receipts.values()) {
+      if (r.turn !== turn || r.kind !== 'commandExecution' || r.synthetic || r.evidence || r.outcome) continue
+      if (candidate || !r.terminal || r.conflict || r.restricted || r.progressOnly || r.childProgressKey) return
+      candidate = r
+    }
+    return candidate
+  }
+
   interruptRequested(turn: AbortSignal): void {
     for (const r of this.receipts.values()) {
-      if (r.turn === turn && !r.synthetic && !r.evidence && !r.outcome) this.mark(r, 'interruptRequested', '已请求停止，尚未确认工具结果。')
+      if (r.turn === turn && !r.synthetic && !r.evidence && !r.outcome) this.mark(r, 'interruptRequested', r.kind === 'commandExecution'
+        ? '已请求停止，回合中断不代表命令已退出。请先核查，切勿直接重试。' : '已请求停止，尚未确认工具结果。')
     }
   }
 
