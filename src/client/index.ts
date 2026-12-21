@@ -10,7 +10,8 @@ import { FastToggle } from './FastToggle.tsx'
 import type { FastToggleInjected } from './FastToggle.tsx'
 import { en, NS, zh } from './locales.ts'
 import { FAST_STYLES } from './styles.ts'
-import { NativeStats } from './NativeStats.tsx'
+import { StatsWithFileChanges } from './file-tool.tsx'
+import { mountNativeViews } from './native-view.ts'
 
 export const inject = ['slots', 'locale', 'remote', 'remote.commands', 'modelDirectories']
 
@@ -23,9 +24,11 @@ export function apply(ctx: Context): void {
     return () => { style.remove() }
   }, 'tavlo-codex: speed switch styles')
   const t = ctx.locale.bind(NS)
+  const views = mountNativeViews(ctx)
   ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
     name: 'conversation.input.right', id: 'tavlo-codex-fast', order: 900, locale: NS,
     inject: (sessionId): FastToggleInjected => ({
+      views,
       directory: ctx.modelDirectories.directoryFor(sessionId).store,
       selectFast: async enabled => {
         const response = await ctx.remote.commands.execute(sessionId, `/codex fast ${enabled ? 'on' : 'off'}`, [])
@@ -37,6 +40,6 @@ export function apply(ctx: Context): void {
   }, FastToggle))
   ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
     name: 'conversation.composer.dock', id: 'tavlo-codex-stats', order: 2, locale: NS,
-    inject: sessionId => ({ directory: ctx.modelDirectories.directoryFor(sessionId).store }),
-  }, NativeStats))
+    inject: sessionId => ({ views, directory: ctx.modelDirectories.directoryFor(sessionId).store }),
+  }, StatsWithFileChanges))
 }

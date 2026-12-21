@@ -11,7 +11,7 @@ import { dirname } from 'node:path'
 import type { EffortLevel, ModelInfo } from './protocol.ts'
 import type { AppServer } from './app-server.ts'
 import { record, text } from './protocol.ts'
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { LlmModelInfo, LlmModelReasoningInfo } from '@deepseek-ai/dsh-llm'
 import { DEFAULT_MODEL_ID } from './constants.ts'
 import { isContextWindow } from './context-window.ts'
@@ -26,6 +26,7 @@ export interface CodexModel {
 }
 
 const EFFORT_LEVELS: readonly EffortLevel[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+const MAX_MODEL_PAGES = 256
 
 const EFFORT_NAMES: Readonly<Record<EffortLevel, string>> = {
   none: 'None',
@@ -40,42 +41,77 @@ const EFFORT_NAMES: Readonly<Record<EffortLevel, string>> = {
 
 /** Fetch Codex's complete native model catalog without creating a thread. */
 export async function fetchCodexModels(server: Pick<AppServer, 'request'>): Promise<ModelInfo[]> {
-  const models: ModelInfo[] = []
+  const models = new Map<string, ModelInfo>()
   let cursor: string | undefined
   const cursors = new Set<string>()
-  do {
+  for (let page = 0; page < MAX_MODEL_PAGES; page++) {
     const result = record(await server.request('model/list', { ...(cursor ? { cursor } : {}) }))
-    for (const raw of Array.isArray(result.data) ? result.data : []) {
+    if (!Array.isArray(result.data)) throw new Error('Codex returned invalid model-list data')
+    for (const raw of result.data) {
       const model = record(raw)
-      if (!text(model.model)) continue
-      models.push({
-        model: text(model.model), displayName: text(model.displayName), description: text(model.description), hidden: model.hidden === true,
+      const id = text(model.model)
+      const hidden = model.hidden === true
+      const previous = models.get(id)
+      // Do not merge conflicting capability lists. Prefer a visible record to a hidden duplicate.
+      if (!id || previous && (!previous.hidden || hidden)) continue
+      models.set(id, {
+        model: id, displayName: text(model.displayName), description: text(model.description), hidden,
         ...(Array.isArray(model.inputModalities) ? { inputModalities: model.inputModalities.filter((m): m is string => typeof m === 'string') } : {}),
-        supportedReasoningEfforts: (Array.isArray(model.supportedReasoningEfforts) ? model.supportedReasoningEfforts : []).map(raw => ({ reasoningEffort: text(record(raw).reasoningEffort) })),
+        ...(Array.isArray(model.supportedReasoningEfforts) ? {
+          supportedReasoningEfforts: model.supportedReasoningEfforts.map(raw => ({ reasoningEffort: text(record(raw).reasoningEffort) })),
+        } : {}),
       })
     }
+    if (result.nextCursor != null && typeof result.nextCursor !== 'string') throw new Error('Codex returned an invalid model-list cursor')
     cursor = text(result.nextCursor) || undefined
-    if (cursor && cursors.has(cursor)) throw new Error('Codex returned a repeated model-list cursor')
-    if (cursor) cursors.add(cursor)
-  } while (cursor)
-  return models
+    if (cursor === undefined) return [...models.values()]
+    if (cursors.has(cursor)) throw new Error('Codex returned a repeated model-list cursor')
+    cursors.add(cursor)
+  }
+  throw new Error(`Codex exceeded the model-list page limit (${MAX_MODEL_PAGES})`)
 }
 
 /** Narrow a DSH effort id to one Codex accepts. */
-export function isEffortLevel(value: string | undefined): value is EffortLevel {
-  return value !== undefined && (EFFORT_LEVELS as readonly string[]).includes(value)
+export function isEffortLevel(value: unknown): value is EffortLevel {
+  return typeof value === 'string' && (EFFORT_LEVELS as readonly string[]).includes(value)
 }
 
+function modelEfforts(options: ModelInfo['supportedReasoningEfforts']): EffortLevel[] | undefined {
+  return options?.map(option => option.reasoningEffort).filter(isEffortLevel)
+}
+
+/** Resolve once for both the native turn and collaboration settings. Null leaves the choice to Codex. */
+export function resolveCodexEffort(
+  explicit: string | null | undefined,
+  nativeDefault: string | null | undefined,
+  model?: Pick<ModelInfo, 'model' | 'supportedReasoningEfforts'>,
+): EffortLevel | null {
+  // The thread's reported default is authoritative for that model, not a user override.
+  if (explicit == null) return isEffortLevel(nativeDefault) ? nativeDefault : null
+  if (!isEffortLevel(explicit)) throw new LlmError(`Tavlo 不支持推理档位 ${JSON.stringify(explicit)}。`, 'UNSUPPORTED_OPTION')
+  const supported = modelEfforts(model?.supportedReasoningEfforts)
+  // A missing list is unknown; an empty list explicitly advertises no efforts.
+  if (model && supported && !supported.includes(explicit)) throw new LlmError(`Codex 模型 ${model.model} 不支持推理档位 ${explicit}。`, 'UNSUPPORTED_OPTION')
+  return explicit
+}
+
+const FALLBACK_MODEL: CodexModel = { id: DEFAULT_MODEL_ID, name: 'Default', description: 'Codex 设置里的模型' }
 /** Shown until Codex has reported its own list. */
-export const FALLBACK_MODELS: readonly CodexModel[] = [
-  { id: DEFAULT_MODEL_ID, name: 'Default', description: 'Codex 设置里的模型' },
-]
+export const FALLBACK_MODELS: readonly CodexModel[] = [FALLBACK_MODEL]
+
+function orderedCatalog(entries: readonly CodexModel[]): CodexModel[] {
+  const unique = new Map<string, CodexModel>()
+  for (const entry of entries) if (!unique.has(entry.id)) unique.set(entry.id, entry)
+  const first = unique.get(DEFAULT_MODEL_ID) ?? FALLBACK_MODEL
+  unique.delete(DEFAULT_MODEL_ID)
+  return [first, ...unique.values()]
+}
 
 /** Codex's answer → menu entries. `default` always stays first. */
 export function fromModelInfo(models: readonly ModelInfo[]): CodexModel[] {
   const entries = models.flatMap((model): CodexModel[] => {
     if (typeof model.model !== 'string' || model.model.length === 0 || model.hidden) return []
-    const efforts = (model.supportedReasoningEfforts ?? []).map(option => option.reasoningEffort).filter(isEffortLevel)
+    const efforts = [...new Set(modelEfforts(model.supportedReasoningEfforts))]
     return [
       {
         id: model.model,
@@ -86,9 +122,7 @@ export function fromModelInfo(models: readonly ModelInfo[]): CodexModel[] {
       },
     ]
   })
-  const first = FALLBACK_MODELS[0]
-  const hasDefault = entries.some((entry) => entry.id === DEFAULT_MODEL_ID)
-  return hasDefault || first === undefined ? entries : [first, ...entries]
+  return orderedCatalog(entries)
 }
 
 function readModel(value: unknown): CodexModel | undefined {
@@ -96,7 +130,7 @@ function readModel(value: unknown): CodexModel | undefined {
   const { id, name, description, efforts, inputModalities } = value as Record<string, unknown>
   if (typeof id !== 'string' || id.length === 0 || typeof name !== 'string') return undefined
   const levels = Array.isArray(efforts)
-    ? efforts.filter((level): level is EffortLevel => typeof level === 'string' && isEffortLevel(level))
+    ? [...new Set(efforts.filter(isEffortLevel))]
     : []
   return {
     id,
@@ -122,7 +156,7 @@ export function parseModelCache(text: string): CodexModel[] | undefined {
   if (version !== CACHE_VERSION || !Array.isArray(models)) return undefined
   const read = models.map(readModel)
   if (read.length === 0 || read.some((model) => model === undefined)) return undefined
-  return read.filter((model) => model !== undefined)
+  return orderedCatalog(read.filter((model) => model !== undefined))
 }
 
 /** The model list for one provider route. */
@@ -196,7 +230,7 @@ export class ModelCatalog {
   }
 
   reasoning(id: string): LlmModelReasoningInfo | undefined {
-    const efforts = this.models.find((model) => model.id === id)?.efforts
+    const efforts = this.models.find((model) => model.id === (id === DEFAULT_MODEL_ID ? this.defaultModel : id))?.efforts
     if (efforts === undefined || efforts.length === 0) return undefined
     return { efforts: efforts.map((level) => ({ id: ReasoningEffortId(level), name: EFFORT_NAMES[level] })) }
   }

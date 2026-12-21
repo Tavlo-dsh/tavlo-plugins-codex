@@ -5,6 +5,7 @@
  * @module tavlo-plugins-codex/request-input
  */
 
+import { isDeepStrictEqual } from 'node:util'
 import type { ReplayEnvelope, RequestMessage } from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-goal'
 import type { HostGoalRound } from './host-goal.ts'
@@ -28,10 +29,14 @@ export type InputBlock =
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'image'; readonly ref: ImageRef }
 
+type OmittedInputKind = 'audio' | 'file' | 'image' | 'other'
+
 /** User input Codex has not received yet. */
 export interface UserInput {
   readonly ids: readonly string[]
   readonly blocks: readonly InputBlock[]
+  /** Kinds not sent to Codex; the stream reports them without exposing attachment details. */
+  readonly omitted?: readonly OmittedInputKind[]
   readonly goalRound?: HostGoalRound
 }
 
@@ -70,13 +75,18 @@ function imageRefOf(attachment: unknown): ImageRef | undefined {
   return attachment as ImageRef
 }
 
-function inputBlocks(message: RequestMessage): InputBlock[] {
+function omittedKind(type: string): OmittedInputKind {
+  return type === 'audio' || type === 'file' || type === 'image' ? type : 'other'
+}
+
+function inputBlocks(message: RequestMessage, omitted: Set<OmittedInputKind>): InputBlock[] {
   return message.content.flatMap((block): InputBlock[] => {
     if (block.type === 'text') return [{ type: 'text', text: block.text }]
     if (block.type === 'image') {
       const ref = imageRefOf(block.attachment)
-      return ref === undefined ? [] : [{ type: 'image', ref }]
+      if (ref !== undefined) return [{ type: 'image', ref }]
     }
+    omitted.add(omittedKind(block.type))
     return []
   })
 }
@@ -86,13 +96,11 @@ function isScheduleNotice(message: RequestMessage): boolean {
   return first?.type === 'text' && first.text.startsWith(SCHEDULE_NOTICE_PREFIX)
 }
 
-function isForwarded(message: RequestMessage, acceptsGoal: (round: HostGoalRound) => boolean): boolean {
-  if (message.role !== 'user') return false
-  if (message.source?.kind === 'goal') return message.id !== undefined && acceptsGoal({ id: message.source.goalId, revision: message.source.revision, round: message.source.round })
+function isInputSource(message: RequestMessage): boolean {
   // Producers extend this union; compare it as a plain string.
   const kind: string | undefined = message.source?.kind
   if (kind === 'schedule' && isScheduleNotice(message)) return false
-  return kind === undefined || FORWARDED_KINDS.has(kind)
+  return kind === undefined || kind === 'goal' || FORWARDED_KINDS.has(kind)
 }
 
 /**
@@ -103,6 +111,7 @@ function isForwarded(message: RequestMessage, acceptsGoal: (round: HostGoalRound
  * @param seen - ids already sent.
  * @param currentTurn - ids of the user messages in the open DSH turn.
  * @param acceptsGoal - validates the current host-owned goal revision and admitted round.
+ * @throws If a candidate lacks durable identity or distinct representations conflict.
  */
 export function unseenUserInput(
   messages: readonly RequestMessage[],
@@ -110,15 +119,43 @@ export function unseenUserInput(
   currentTurn: ReadonlySet<string>,
   acceptsGoal: (round: HostGoalRound) => boolean = () => false,
 ): UserInput {
-  const fresh = messagesAfterLastReply(messages).filter(
-    (message) =>
-      isForwarded(message, acceptsGoal) && (message.id === undefined || (!seen.has(message.id) && currentTurn.has(message.id))),
-  )
-  const source = fresh.find(message => message.source?.kind === 'goal')?.source
+  const candidates = new Map<string, RequestMessage>()
+  for (const message of messagesAfterLastReply(messages)) {
+    if (message.role !== 'user') continue
+    const id = message.id
+    if (typeof id !== 'string' || id.trim().length === 0) {
+      if (isInputSource(message)) throw new Error('Codex 无法提交缺少持久消息编号的输入；请通过当前会话发送。')
+      continue
+    }
+    if (seen.has(id) || !currentTurn.has(id)) continue
+    const previous = candidates.get(id)
+    if (!previous) candidates.set(id, message)
+    else if (!isDeepStrictEqual(previous.source, message.source) || !isDeepStrictEqual(previous.content, message.content)) {
+      throw new Error('Codex 无法提交输入：相同消息编号对应不同内容或来源；请先核查本轮消息。')
+    }
+  }
+
+  const ids: string[] = []
+  const blocks: InputBlock[] = []
+  const omitted = new Set<OmittedInputKind>()
+  let goalRound: HostGoalRound | undefined
+  for (const [id, message] of candidates) {
+    if (!isInputSource(message)) continue
+    const source = message.source
+    if (!source) throw new Error('Codex 无法提交来源不明的输入；请先核查本轮消息。')
+    if (source.kind === 'goal') {
+      const round = { id: source.goalId, revision: source.revision, round: source.round }
+      if (!acceptsGoal(round)) continue
+      goalRound ??= round
+    }
+    ids.push(id)
+    for (const block of inputBlocks(message, omitted)) blocks.push(block)
+  }
   return {
-    ids: fresh.flatMap((message) => (message.id === undefined ? [] : [message.id])),
-    blocks: fresh.flatMap(inputBlocks),
-    ...(source?.kind === 'goal' ? { goalRound: { id: source.goalId, revision: source.revision, round: source.round } } : {}),
+    ids,
+    blocks,
+    ...(omitted.size === 0 ? {} : { omitted: [...omitted] }),
+    ...(goalRound === undefined ? {} : { goalRound }),
   }
 }
 
@@ -130,8 +167,9 @@ interface NativeSession {
 }
 
 /** Envelope tying a DSH session to its Codex session. */
-export function nativeReplayState(codexSessionId: string, dshSessionId: string, codexTurnId?: string): ReplayEnvelope {
-  const response: NativeSession = { codexSessionId, dshSessionId, ...(codexTurnId === undefined ? {} : { codexTurnId }) }
+export function nativeReplayState(codexSessionId: string, dshSessionId: string, codexTurnId?: string,
+  verified?: { operationLedgerVersion: 1; codexTurnCompleted?: true }): ReplayEnvelope {
+  const response: NativeSession = { codexSessionId, dshSessionId, ...(codexTurnId === undefined ? {} : { codexTurnId }), ...verified }
   return { response }
 }
 

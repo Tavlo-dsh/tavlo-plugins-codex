@@ -14,9 +14,12 @@ import type {} from '@deepseek-ai/dsh-agent'
 import type { FastToggleInjected } from './FastToggle.tsx'
 import type { NS } from './locales.ts'
 import { compactTokens, statsView } from './stats-view.ts'
+import { useNativeView } from './native-view.ts'
+import type { NativeView } from '../native-state.ts'
 
 export type NativeStatsProps = Pick<PropsRuntime<'conversation.composer.dock'>, 'useProjection' | 'useSession'>
-  & Pick<FastToggleInjected, 'directory'> & PropsLocale<typeof NS>
+  & Partial<Pick<PropsRuntime<'conversation.composer.dock'>, 'sessionId' | 'useAccess'>>
+  & Pick<FastToggleInjected, 'directory' | 'views'> & PropsLocale<typeof NS>
 
 type StatId = 'speed' | 'usage' | 'context'
 
@@ -100,13 +103,16 @@ function tokenCount(value: number): string {
   return `${value.toLocaleString()} tok`
 }
 
-export function NativeStats({ useProjection, useSession, directory, t }: NativeStatsProps) {
-  const state = useProjection('tavloCodex')
+export function NativeStats(props: NativeStatsProps) {
+  const state = useNativeView(props)
+  return state ? <NativeReadings key={props.sessionId} {...props} state={state} /> : null
+}
+
+export function NativeReadings({ state, useProjection, directory, t }: NativeStatsProps & { state: NativeView }) {
   const selection = useProjection('modelSelection')
   const models = useSyncExternalStore(listener => directory.subscribe(listener), () => directory.getSnapshot())
   const model = selection?.next ?? models.current ?? selection?.lastUsed
-  const unavailable = useSession(s => s.subagent !== null || s.removed || s.openState !== 'open')
-  if (!state || model?.provider !== 'codex' || unavailable) return null
+  if (model?.provider !== 'codex') return null
   const view = statsView(state, model.model)
   if (!view.observed && !state.threadId && !state.usage.last) return null
   const total = state.usage.consumed

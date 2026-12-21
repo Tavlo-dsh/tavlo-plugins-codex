@@ -5,8 +5,9 @@ import { positiveInteger, record } from './protocol.ts'
 
 const fields = Object.keys(zeroUsage()) as (keyof Usage)[]
 const normalize = (raw: unknown): Usage | undefined => {
-  const u = tokenUsage(raw)
-  return u === undefined ? undefined : { ...zeroUsage(), ...u }
+  const u = tokenUsage(raw), reported = record(raw).totalTokens
+  if (!u || !positiveInteger(u.totalTokens) || (reported !== undefined && reported !== u.totalTokens)) return undefined
+  return { ...zeroUsage(), ...u }
 }
 const add = (a: Usage, b: Usage): Usage => Object.fromEntries(fields.map(k => [k, a[k] + b[k]])) as Usage
 const subtract = (a: Usage, b: Usage): Usage => Object.fromEntries(fields.map(k => [k, a[k] - b[k]])) as Usage
@@ -14,36 +15,44 @@ const contains = (a: Usage, b: Usage): boolean => fields.every(k => a[k] >= b[k]
 
 /** A cumulative watermark, not a sum of notifications. Unknown resumed history is excluded. */
 export class UsageTracker {
-  private unknownBaseline: boolean
-  private resetAllowed = false
+  private resetFrom: string | undefined
   private activeTurnId: string | undefined
-  private finishedTurn: { turnId: string; durationMs: number } | undefined
+  private finishedTurn: { turnId: string; durationMs?: number } | undefined
   constructor(private state: NativeState['usage'], newThread: boolean) {
-    this.unknownBaseline = !newThread && state.nativeTotal === undefined
-    this.finishedTurn = state.lastTurn
     if (newThread) this.resetThread()
+    else {
+      // A restored lastTurn describes history, not a live owner for late notifications.
+      this.state = { ...state, turnConsumed: zeroUsage() }
+      // Legacy projections cleared only `last`, or persisted the zero-component transition.
+      if (state.awaitingRequest || state.last?.totalTokens === 0 || (!state.last && state.nativeTotal?.totalTokens)) this.clearSample()
+    }
   }
   get snapshot(): NativeState['usage'] { return structuredClone(this.state) }
   beginTurn(model: string): void {
     const changedModel = this.state.model !== undefined && this.state.model !== model
-    this.resetAllowed = true
+    this.resetFrom = this.state.turnId
     this.activeTurnId = undefined
     this.finishedTurn = undefined
     this.state = { ...this.state, model, turnConsumed: zeroUsage() }
     if (changedModel) { this.clearContext(); delete this.state.lastTurn }
   }
   clearContext(): void { delete this.state.last; delete this.state.contextWindow }
-  clearSample(): void { delete this.state.last }
+  clearSample(): void {
+    delete this.state.last
+    this.state.awaitingRequest = true
+  }
   resetThread(): void {
-    this.unknownBaseline = false
-    this.resetAllowed = false
+    this.resetFrom = undefined
     this.activeTurnId = undefined
     this.finishedTurn = undefined
     this.state = { consumed: zeroUsage(), turnConsumed: zeroUsage(), nativeTotal: zeroUsage(), baseline: 'exact' }
   }
   rebaseUnknown(): void {
-    this.unknownBaseline = true
+    this.resetFrom = undefined
+    this.activeTurnId = undefined
+    delete this.state.awaitingRequest
     delete this.state.nativeTotal
+    delete this.state.baseline
     delete this.state.turnId
     delete this.state.lastTurn
     this.finishedTurn = undefined
@@ -56,60 +65,68 @@ export class UsageTracker {
   }
   /** Pair output with native whole-turn duration, never a DSH mirrored tool step's timing. */
   finishTurn(turnId: string, durationMs: unknown): void {
-    if (!positiveInteger(durationMs) || this.activeTurnId !== turnId || this.finishedTurn?.turnId === turnId) return
-    this.finishedTurn = { turnId, durationMs }
+    if (this.activeTurnId !== turnId || (this.finishedTurn?.turnId === turnId && this.finishedTurn.durationMs)) return
+    this.finishedTurn = positiveInteger(durationMs) ? { turnId, durationMs } : { turnId }
     this.refreshTurnTiming()
   }
   private refreshTurnTiming(): void {
-    if (this.finishedTurn && this.state.turnId === this.finishedTurn.turnId) {
+    if (this.finishedTurn?.durationMs && this.state.turnId === this.finishedTurn.turnId) {
       const outputTokens = this.state.turnConsumed.outputTokens
       if (positiveInteger(outputTokens)) {
-        this.state = { ...this.state, lastTurn: { ...this.finishedTurn, outputTokens } }
+        const { turnId, durationMs } = this.finishedTurn
+        this.state = { ...this.state, lastTurn: { turnId, durationMs, outputTokens } }
       }
     }
   }
-  update(raw: unknown, turnId: string | undefined, model: string, active: boolean): boolean {
+  update(raw: unknown, turnId: string | undefined, model: string, active: boolean, compacting = false): boolean {
     const wire = record(raw), total = normalize(wire.total), last = normalize(wire.last)
     if (total === undefined || last === undefined || !contains(total, last)) return false
     const previous = this.state.nativeTotal
-    if (active && turnId !== undefined) {
-      if (this.activeTurnId !== undefined && this.activeTurnId !== turnId) return false
-      if (this.activeTurnId === undefined && this.state.turnId === turnId) return false
-      this.activeTurnId = turnId
-    }
-    const lateCompletedTurn = !active && turnId === undefined
-      && this.activeTurnId !== undefined && this.finishedTurn?.turnId === this.activeTurnId
-    const effectiveTurnId = turnId ?? (lateCompletedTurn || active ? this.activeTurnId : undefined)
-    const observedTurn = active || lateCompletedTurn || (turnId !== undefined && turnId === this.activeTurnId)
+    if (turnId && this.activeTurnId && this.activeTurnId !== turnId) return false
+    if (active && turnId && !this.activeTurnId && this.state.turnId === turnId) return false
+    // Neither a changed `last` nor a new window at the old watermark proves a new request.
+    if (previous?.totalTokens === total.totalTokens) return false
+    const effectiveTurnId = turnId ?? this.activeTurnId
+    const observedTurn = active || (this.activeTurnId !== undefined && this.finishedTurn?.turnId === this.activeTurnId)
+    const contextWindow = positiveInteger(wire.modelContextWindow) ? wire.modelContextWindow
+      : this.state.model === model ? this.state.contextWindow : undefined
     let delta: Usage
     let baseline = this.state.baseline ?? 'exact'
-    if (!observedTurn) {
-      // Startup/idle observations establish the watermark without charging history.
+    if (compacting || !observedTurn) {
+      // Carry a valid advancing watermark forward so redelivery (or the next delta)
+      // cannot charge idle history or count compaction as an ordinary request.
       if (previous && !contains(total, previous)) return false
-      delta = previous ? subtract(total, previous) : zeroUsage()
-    } else if (this.unknownBaseline || previous === undefined) {
+      if (compacting) this.clearSample()
+      this.state.nativeTotal = total
+      if (!this.state.awaitingRequest) {
+        this.state.last = last
+        this.state.model = model
+        this.state.contextWindow = contextWindow
+      }
+      if (turnId) this.state.turnId = turnId
+      return true
+    } else if (previous === undefined) {
       delta = last
       baseline = 'inferred'
     } else if (!contains(total, previous)) {
-      if (!this.resetAllowed) return false // stale notification in the same native turn
+      // A local begin, a missing id, or a change in bucket mix is not evidence of a reset.
+      if (!this.resetFrom || !turnId || turnId !== this.activeTurnId || turnId === this.resetFrom
+        || total.totalTokens >= previous.totalTokens) return false
       delta = last
       baseline = 'reset'
-    } else delta = subtract(total, previous)
-    const contextWindow = positiveInteger(wire.modelContextWindow) ? wire.modelContextWindow : undefined
-    const changed = fields.some(k => delta[k] !== 0)
-      || fields.some(k => this.state.last?.[k] !== last[k])
-      || this.state.contextWindow !== contextWindow
-      || this.state.nativeTotal === undefined
-      || fields.some(k => this.state.nativeTotal?.[k] !== total[k])
-      || this.state.turnId !== effectiveTurnId || this.state.model !== model || this.state.baseline !== baseline
-    if (!changed) return false
-    this.resetAllowed = false
-    this.unknownBaseline = false
-    const { contextWindow: _oldContextWindow, ...withoutOldContextWindow } = this.state
+    } else {
+      delta = subtract(total, previous)
+      // Across a boundary last must fit wholly in new work. Outside it, a late
+      // output correction can legitimately describe more than the latest delta.
+      if (this.state.awaitingRequest && !contains(delta, last)) return false
+    }
+    const consumed = add(this.state.consumed, delta), turnConsumed = add(this.state.turnConsumed, delta)
+    if (!fields.every(k => Number.isSafeInteger(consumed[k]) && Number.isSafeInteger(turnConsumed[k]))) return false
+    this.resetFrom = undefined
+    this.activeTurnId = effectiveTurnId
+    const { contextWindow: _oldContextWindow, awaitingRequest: _waiting, ...current } = this.state
     this.state = {
-      ...withoutOldContextWindow, nativeTotal: total, last, baseline, model,
-      consumed: add(this.state.consumed, delta),
-      turnConsumed: observedTurn ? add(this.state.turnConsumed, delta) : this.state.turnConsumed,
+      ...current, nativeTotal: total, last, baseline, model, consumed, turnConsumed,
       ...(effectiveTurnId ? { turnId: effectiveTurnId } : {}),
       ...(contextWindow === undefined ? {} : { contextWindow }),
     }
